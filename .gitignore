@@ -5,3 +5,14 @@ dist
 ios/App/Pods
 *.ipa
 .DS_Store
+
+# Arquivos sensíveis e variáveis de ambiente
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.jks
+*.keystore
+secrets.*
