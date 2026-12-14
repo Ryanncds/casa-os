@@ -1,12 +1,29 @@
 export type ThemeMode = 'dark' | 'light';
 
-export type AppTab = 'home' | 'pool' | 'connections';
+export type AppTab = 'lights' | 'bluetooth';
 
 export type TransportMode = 'ble' | 'mock';
 
 export type BleProtocolId = 'dmrrba-5a' | 'hilighting-55' | 'elk-bledom' | 'triones';
 
 export type BleZoneSlot = 'pool' | 'waterfall';
+
+export type ZoneTarget = 'all' | 'pool' | 'waterfall';
+
+export type LightMode = 'color' | 'white' | 'effect';
+
+export type LightControlTab = 'color' | 'white' | 'effect' | 'timer';
+
+export type BleTimerRepeat = 'daily' | 'weekdays' | 'weekends' | 'once';
+
+export interface BleTimerSchedule {
+  id: string;
+  hour: number;
+  minute: number;
+  action: 'on' | 'off';
+  repeat: BleTimerRepeat;
+  enabled: boolean;
+}
 
 export interface BleCharacteristicRef {
   serviceUuid: string;
@@ -64,8 +81,12 @@ export interface RgbColor {
 
 export interface PoolZoneState {
   on: boolean;
+  mode: LightMode;
   color: RgbColor;
-  brightness: number; // 10..100
+  kelvin: number; // 1800..12000
+  effectId: number; // 0..9
+  effectSpeed: number; // 1..100
+  brightness: number; // 1..100
 }
 
 export type HouseRoom = 'Todos' | 'Piscina' | 'Cozinha' | 'Garagem' | 'Luminárias';
