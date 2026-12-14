@@ -1,5 +1,10 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import type { HouseSwitchDevice, TransportMode, TuyaConfig } from '../types/devices';
+import type {
+  HouseSwitchDevice,
+  TransportMode,
+  TuyaConfig,
+  TuyaDiscoveredDevice,
+} from '../types/devices';
 
 export const DEFAULT_TUYA_CONFIG: TuyaConfig = {
   apiBase: import.meta.env.VITE_TUYA_API_BASE ?? 'https://openapi.tuyaus.com',
@@ -10,28 +15,25 @@ export const DEFAULT_TUYA_CONFIG: TuyaConfig = {
 export const DEFAULT_HOUSE_SWITCHES: HouseSwitchDevice[] = [
   {
     id: 'pendentes-pergolado',
-    name: 'Pendentes Pergolado',
-    subtitle: '2400K Filamento',
+    name: 'Pergolado',
     room: 'Piscina',
     kind: 'filament',
-    on: true,
+    on: false,
     tuyaDeviceId: '',
     dpCode: 'switch_1',
   },
   {
     id: 'postes-balizadores',
-    name: 'Postes Balizadores',
-    subtitle: 'Jardim Lateral',
-    room: 'Luminárias',
+    name: 'Balizadores',
+    room: 'Externo',
     kind: 'filament',
-    on: true,
+    on: false,
     tuyaDeviceId: '',
     dpCode: 'switch_1',
   },
   {
     id: 'motor-cascata',
     name: 'Motor Cascata',
-    subtitle: 'Lâmina d’Água',
     room: 'Piscina',
     kind: 'motor',
     on: false,
@@ -41,7 +43,6 @@ export const DEFAULT_HOUSE_SWITCHES: HouseSwitchDevice[] = [
   {
     id: 'bomba-piscina',
     name: 'Bomba Piscina',
-    subtitle: 'Filtragem',
     room: 'Piscina',
     kind: 'motor',
     on: false,
@@ -50,8 +51,7 @@ export const DEFAULT_HOUSE_SWITCHES: HouseSwitchDevice[] = [
   },
   {
     id: 'luz-cozinha',
-    name: 'Luz Cozinha',
-    subtitle: 'Ilha Gourmet',
+    name: 'Cozinha',
     room: 'Cozinha',
     kind: 'ambient',
     on: false,
@@ -60,8 +60,7 @@ export const DEFAULT_HOUSE_SWITCHES: HouseSwitchDevice[] = [
   },
   {
     id: 'luz-garagem',
-    name: 'Luz Garagem',
-    subtitle: 'Acesso Veículos',
+    name: 'Garagem',
     room: 'Garagem',
     kind: 'ambient',
     on: false,
@@ -70,11 +69,10 @@ export const DEFAULT_HOUSE_SWITCHES: HouseSwitchDevice[] = [
   },
   {
     id: 'luminarias-externas',
-    name: 'Luminárias Externas',
-    subtitle: 'Fachada & Muro',
-    room: 'Luminárias',
+    name: 'Luminárias',
+    room: 'Externo',
     kind: 'filament',
-    on: true,
+    on: false,
     tuyaDeviceId: '',
     dpCode: 'switch_1',
   },
@@ -96,6 +94,19 @@ interface TuyaApiResponse<T> {
 interface TuyaTokenResult {
   access_token: string;
   expire_time: number;
+}
+
+interface TuyaRawDevice {
+  id?: string;
+  name?: string;
+  customName?: string;
+  category?: string;
+  isOnline?: boolean;
+}
+
+interface TuyaStatusItem {
+  code?: string;
+  value?: unknown;
 }
 
 let cachedToken: TuyaTokenCache | null = null;
@@ -169,8 +180,8 @@ async function tuyaRequest<T>(
       url,
       headers,
       data: bodyObject,
-      connectTimeout: 4000,
-      readTimeout: 5000,
+      connectTimeout: 5000,
+      readTimeout: 6000,
     });
     return res.data as TuyaApiResponse<T>;
   }
@@ -185,7 +196,7 @@ async function tuyaRequest<T>(
 
 export async function getTuyaAccessToken(config: TuyaConfig): Promise<string> {
   if (!config.clientId.trim() || !config.clientSecret.trim()) {
-    throw new Error('Credenciais Tuya/Ekaza não configuradas.');
+    throw new Error('Informe Client ID e Client Secret da conta Tuya/Ekaza.');
   }
 
   if (
@@ -206,7 +217,7 @@ export async function getTuyaAccessToken(config: TuyaConfig): Promise<string> {
 
   const data = await tuyaRequest<TuyaTokenResult>('GET', config.apiBase, path, headers);
   if (!data.success || !data.result?.access_token) {
-    throw new Error(data.msg ?? 'Falha ao autenticar na Tuya OpenAPI v2.0.');
+    throw new Error(data.msg ?? 'Falha ao autenticar na Tuya.');
   }
 
   cachedToken = {
@@ -216,6 +227,62 @@ export async function getTuyaAccessToken(config: TuyaConfig): Promise<string> {
   };
 
   return cachedToken.accessToken;
+}
+
+export async function listTuyaCloudDevices(config: TuyaConfig): Promise<TuyaDiscoveredDevice[]> {
+  const token = await getTuyaAccessToken(config);
+  const path = '/v2.0/cloud/thing/device?page_size=20';
+  const headers = await buildTuyaHeaders({
+    method: 'GET',
+    pathAndQuery: path,
+    bodyString: '',
+    config,
+    accessToken: token,
+  });
+
+  const res = await tuyaRequest<TuyaRawDevice[]>('GET', config.apiBase, path, headers);
+  if (!res.success || !Array.isArray(res.result)) {
+    throw new Error(res.msg ?? 'Não foi possível importar dispositivos Ekaza.');
+  }
+
+  return res.result
+    .filter((d): d is TuyaRawDevice & { id: string } => typeof d.id === 'string' && d.id.length > 0)
+    .map((d) => ({
+      id: d.id,
+      name: (d.customName || d.name || 'Interruptor Ekaza').trim(),
+      category: d.category ?? 'switch',
+      online: d.isOnline !== false,
+      switchCodes: ['switch_1', 'switch_2', 'switch_3', 'switch'],
+    }));
+}
+
+export async function fetchEkazaSwitchState(
+  device: HouseSwitchDevice,
+  config: TuyaConfig,
+): Promise<boolean | null> {
+  if (!config.clientId.trim() || !config.clientSecret.trim() || !device.tuyaDeviceId.trim()) {
+    return null;
+  }
+
+  try {
+    const token = await getTuyaAccessToken(config);
+    const path = `/v1.0/iot-03/devices/${encodeURIComponent(device.tuyaDeviceId.trim())}/status`;
+    const headers = await buildTuyaHeaders({
+      method: 'GET',
+      pathAndQuery: path,
+      bodyString: '',
+      config,
+      accessToken: token,
+    });
+    const res = await tuyaRequest<TuyaStatusItem[]>('GET', config.apiBase, path, headers);
+    if (!res.success || !Array.isArray(res.result)) return null;
+
+    const targetCode = device.dpCode || 'switch_1';
+    const match = res.result.find((s) => s.code === targetCode) ?? res.result[0];
+    return typeof match?.value === 'boolean' ? match.value : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function sendEkazaSwitchCommand(params: {
@@ -252,14 +319,14 @@ export async function sendEkazaSwitchCommand(params: {
 
     const response = await tuyaRequest<boolean>('POST', config.apiBase, path, headers, body);
     if (!response.success) {
-      return { ok: false, simulated: false, error: response.msg ?? 'Comando Tuya rejeitado.' };
+      return { ok: false, simulated: false, error: response.msg ?? 'Comando rejeitado.' };
     }
     return { ok: true, simulated: false };
   } catch (err) {
     return {
       ok: false,
       simulated: false,
-      error: err instanceof Error ? err.message : 'Erro de comunicação Tuya.',
+      error: err instanceof Error ? err.message : 'Erro de comunicação Ekaza.',
     };
   }
 }

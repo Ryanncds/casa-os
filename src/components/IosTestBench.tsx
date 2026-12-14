@@ -236,7 +236,7 @@ export function IosTestBench({
   };
 
   return (
-    <div className="flex min-h-screen w-full items-center justify-center gap-7 overflow-auto bg-[#020203] px-6 py-4 text-[#F2F2F0]">
+    <div className="flex min-h-screen w-full items-center justify-center gap-7 overflow-auto bg-[#070709] px-6 py-4 text-[#F5F4F0]">
       {/* Centerpiece iPhone 16 Pro Hardware Frame */}
       <div
         className="flex shrink-0 items-center justify-center"
@@ -271,8 +271,8 @@ export function IosTestBench({
             <div className="pointer-events-none absolute inset-x-0 top-0 z-40 flex h-[54px] items-center justify-between px-7 pt-1 text-[13px] font-medium tracking-tight text-[var(--ink-primary)]">
               <span className="tabular-nums">{clockText}</span>
               <div className="flex items-center gap-1.5">
-                <span className="type-mono text-[10px] opacity-80">
-                  {transportMode === 'ble' ? 'BLE' : 'MOCK'}
+                <span className="type-num text-[10px] opacity-80">
+                  {transportMode === 'ble' ? 'BLE' : 'SIM'}
                 </span>
                 <div className="h-[11px] w-[22px] rounded-[3.5px] border border-current p-[1.5px] opacity-85">
                   <div className="h-full w-4/5 rounded-[1.5px] bg-current" />

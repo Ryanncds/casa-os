@@ -1,6 +1,6 @@
 export type ThemeMode = 'dark' | 'light';
 
-export type AppTab = 'lights' | 'bluetooth';
+export type AppTab = 'home' | 'lights' | 'devices';
 
 export type TransportMode = 'ble' | 'mock';
 
@@ -89,15 +89,14 @@ export interface PoolZoneState {
   brightness: number; // 1..100
 }
 
-export type HouseRoom = 'Todos' | 'Piscina' | 'Cozinha' | 'Garagem' | 'Luminárias';
+export type HouseRoom = 'Tudo' | 'Piscina' | 'Cozinha' | 'Garagem' | 'Externo';
 
 export type SwitchKind = 'filament' | 'motor' | 'ambient';
 
 export interface HouseSwitchDevice {
   id: string;
   name: string;
-  subtitle: string;
-  room: Exclude<HouseRoom, 'Todos'>;
+  room: Exclude<HouseRoom, 'Tudo'>;
   kind: SwitchKind;
   on: boolean;
   tuyaDeviceId: string;
@@ -108,6 +107,14 @@ export interface TuyaConfig {
   apiBase: string;
   clientId: string;
   clientSecret: string;
+}
+
+export interface TuyaDiscoveredDevice {
+  id: string;
+  name: string;
+  category: string;
+  online: boolean;
+  switchCodes: string[];
 }
 
 export type GateStatus = 'closed' | 'pulsing' | 'open';

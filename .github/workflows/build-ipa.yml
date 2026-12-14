@@ -31,8 +31,11 @@ jobs:
           fi
           npx cap sync ios
 
-      - name: Patch Info.plist for Bluetooth LE and Local Network
+      - name: Patch Info.plist and AppIcon for iOS
         run: |
+          if [ -f "public/app-icon.png" ] && [ -d "ios/App/App/Assets.xcassets/AppIcon.appiconset" ]; then
+            cp public/app-icon.png ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png
+          fi
           python3 - <<'PY'
           import plistlib
           from pathlib import Path

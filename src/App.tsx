@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bluetooth, Moon, Power, Sun, Waves } from 'lucide-react';
+import { Home, Moon, Power, SlidersHorizontal, Sun, Waves } from 'lucide-react';
 import type {
   AppTab,
   BleDeviceInfo,
   BleTimerSchedule,
   BleZoneSlot,
+  GateStatus,
+  HouseRoom,
+  HouseSwitchDevice,
   IllumiBleConfig,
   PoolZoneState,
+  PpaConfig,
   RgbColor,
   ThemeMode,
   TransportMode,
+  TuyaConfig,
   ZoneTarget,
 } from './types/devices';
 import { rgbToHex } from './services/magicHome';
@@ -31,19 +36,34 @@ import {
   syncBleClock,
 } from './services/illumiBle';
 import {
+  DEFAULT_HOUSE_SWITCHES,
+  DEFAULT_TUYA_CONFIG,
+  fetchEkazaSwitchState,
+  sendEkazaSwitchCommand,
+} from './services/ekazaTuya';
+import {
+  DEFAULT_PPA_CONFIG,
+  fetchPpaGateStatus,
+  PPA_PULSE_DURATION_MS,
+  triggerPpaGatePulse,
+} from './services/ppaContatto';
+import {
   hydrateFromPreferences,
   readLocalJson,
   triggerHaptic,
   writeLocalJson,
 } from './services/storage';
+import { BrandMark } from './components/BrandMark';
+import { SplashOverlay } from './components/SplashOverlay';
 import { IosTestBench } from './components/IosTestBench';
+import { HomeView } from './components/HomeView';
 import { LightStudioView } from './components/LightStudioView';
-import { BluetoothView } from './components/BluetoothView';
+import { DevicesView } from './components/DevicesView';
 
 const DEFAULT_POOL_STATE: PoolZoneState = {
   on: true,
   mode: 'color',
-  color: { r: 0, g: 180, b: 255 },
+  color: { r: 14, g: 165, b: 233 },
   kelvin: 3000,
   effectId: 0,
   effectSpeed: 65,
@@ -53,7 +73,7 @@ const DEFAULT_POOL_STATE: PoolZoneState = {
 const DEFAULT_WATERFALL_STATE: PoolZoneState = {
   on: true,
   mode: 'color',
-  color: { r: 0, g: 180, b: 255 },
+  color: { r: 14, g: 165, b: 233 },
   kelvin: 3000,
   effectId: 0,
   effectSpeed: 65,
@@ -81,9 +101,25 @@ function hydrateZoneState(key: string, fallback: PoolZoneState): PoolZoneState {
   };
 }
 
+function hydrateSwitches(): HouseSwitchDevice[] {
+  const saved = readLocalJson<HouseSwitchDevice[]>('switches', []);
+  if (!Array.isArray(saved) || saved.length === 0) return DEFAULT_HOUSE_SWITCHES;
+  return DEFAULT_HOUSE_SWITCHES.map((def) => {
+    const prev = saved.find((s) => s.id === def.id);
+    if (!prev) return def;
+    return {
+      ...def,
+      on: Boolean(prev.on),
+      tuyaDeviceId: prev.tuyaDeviceId ?? def.tuyaDeviceId,
+      dpCode: prev.dpCode ?? def.dpCode,
+    };
+  });
+}
+
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readLocalJson<ThemeMode>('theme', 'dark'));
-  const [activeTab, setActiveTab] = useState<AppTab>('lights');
+  const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [selectedRoom, setSelectedRoom] = useState<HouseRoom>('Tudo');
   const [zoneTarget, setZoneTarget] = useState<ZoneTarget>('all');
   const [transportMode, setTransportMode] = useState<TransportMode>(readInitialTransportMode);
   const [bleConfig, setBleConfig] = useState<IllumiBleConfig>(() => {
@@ -97,17 +133,26 @@ export function App() {
   const [bleConnections, setBleConnections] = useState<Record<BleZoneSlot, BleDeviceInfo | null>>(
     () => getBleConnections(),
   );
+  const [tuyaConfig, setTuyaConfig] = useState<TuyaConfig>(() =>
+    readLocalJson<TuyaConfig>('tuyaConfig', DEFAULT_TUYA_CONFIG),
+  );
+  const [ppaConfig, setPpaConfig] = useState<PpaConfig>(() =>
+    readLocalJson<PpaConfig>('ppaConfig', DEFAULT_PPA_CONFIG),
+  );
   const [poolState, setPoolState] = useState<PoolZoneState>(() =>
     hydrateZoneState('poolState', DEFAULT_POOL_STATE),
   );
   const [waterfallState, setWaterfallState] = useState<PoolZoneState>(() =>
     hydrateZoneState('waterfallState', DEFAULT_WATERFALL_STATE),
   );
+  const [switches, setSwitches] = useState<HouseSwitchDevice[]>(hydrateSwitches);
+  const [gateStatus, setGateStatus] = useState<GateStatus>('closed');
   const [timers, setTimers] = useState<BleTimerSchedule[]>(() =>
     readLocalJson<BleTimerSchedule[]>('bleTimers', []),
   );
   const [sleepEndAt, setSleepEndAt] = useState<number | null>(null);
   const [sleepSecondsLeft, setSleepSecondsLeft] = useState<number | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeBleConnections(setBleConnections);
@@ -123,12 +168,48 @@ export function App() {
           protocol: sanitizeBleProtocol(savedBle.protocol),
         });
       }
+      const savedTuya = await hydrateFromPreferences<TuyaConfig>('tuyaConfig');
+      if (savedTuya) setTuyaConfig(savedTuya);
+      const savedPpa = await hydrateFromPreferences<PpaConfig>('ppaConfig');
+      if (savedPpa) setPpaConfig(savedPpa);
       const savedTheme = await hydrateFromPreferences<ThemeMode>('theme');
       if (savedTheme) setTheme(savedTheme);
       const savedTimers = await hydrateFromPreferences<BleTimerSchedule[]>('bleTimers');
       if (savedTimers) setTimers(savedTimers);
     })();
   }, []);
+
+  // Sync live PPA gate state and configured Ekaza switch states on launch
+  const refreshGateStatus = useCallback(() => {
+    void fetchPpaGateStatus(ppaConfig, transportMode).then((status) => {
+      if (status) setGateStatus(status);
+    });
+  }, [ppaConfig, transportMode]);
+
+  useEffect(() => {
+    refreshGateStatus();
+  }, [refreshGateStatus]);
+
+  useEffect(() => {
+    if (transportMode === 'mock' || !tuyaConfig.clientId.trim() || !tuyaConfig.clientSecret.trim()) {
+      return;
+    }
+    const configured = switches.filter((s) => s.tuyaDeviceId.trim().length > 0);
+    if (configured.length === 0) return;
+
+    void Promise.all(
+      configured.map(async (dev) => {
+        const liveOn = await fetchEkazaSwitchState(dev, tuyaConfig);
+        if (liveOn !== null) {
+          setSwitches((prev) =>
+            prev.map((item) => (item.id === dev.id ? { ...item, on: liveOn } : item)),
+          );
+        }
+      }),
+    );
+    // Only sync on mount / credentials update
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tuyaConfig.clientId, tuyaConfig.clientSecret, transportMode]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -160,6 +241,18 @@ export function App() {
   }, [bleConfig]);
 
   useEffect(() => {
+    writeLocalJson('tuyaConfig', tuyaConfig);
+  }, [tuyaConfig]);
+
+  useEffect(() => {
+    writeLocalJson('ppaConfig', ppaConfig);
+  }, [ppaConfig]);
+
+  useEffect(() => {
+    writeLocalJson('switches', switches);
+  }, [switches]);
+
+  useEffect(() => {
     writeLocalJson('bleTimers', timers);
   }, [timers]);
 
@@ -174,7 +267,7 @@ export function App() {
     [transportMode],
   );
 
-  // In-app sleep countdown timer
+  // Sleep countdown timer
   useEffect(() => {
     if (sleepEndAt === null) {
       setSleepSecondsLeft(null);
@@ -207,50 +300,63 @@ export function App() {
     setBleConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const updateTuyaConfig = useCallback((patch: Partial<TuyaConfig>) => {
+    setTuyaConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const updatePpaConfig = useCallback((patch: Partial<PpaConfig>) => {
+    setPpaConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const applyTargetPatch = useCallback(
-    (patch: Partial<PoolZoneState>): { prev: PoolZoneState; next: PoolZoneState } => {
-      const prev = zoneTarget === 'waterfall' ? waterfallState : poolState;
+    (
+      target: ZoneTarget,
+      patch: Partial<PoolZoneState>,
+    ): { prev: PoolZoneState; next: PoolZoneState } => {
+      const prev = target === 'waterfall' ? waterfallState : poolState;
       const next = { ...prev, ...patch };
-      if (zoneTarget === 'all' || zoneTarget === 'pool') {
+      if (target === 'all' || target === 'pool') {
         setPoolState((p) => ({ ...p, ...patch }));
       }
-      if (zoneTarget === 'all' || zoneTarget === 'waterfall') {
+      if (target === 'all' || target === 'waterfall') {
         setWaterfallState((w) => ({ ...w, ...patch }));
       }
       return { prev, next };
     },
-    [poolState, waterfallState, zoneTarget],
+    [poolState, waterfallState],
   );
 
-  const handleTogglePower = useCallback(() => {
-    triggerHaptic('medium');
-    const current = zoneTarget === 'waterfall' ? waterfallState : poolState;
-    const nextOn = !current.on;
-    applyTargetPatch({ on: nextOn });
+  const handleTogglePower = useCallback(
+    (explicitTarget?: ZoneTarget) => {
+      triggerHaptic('medium');
+      const target = explicitTarget ?? zoneTarget;
+      const current = target === 'waterfall' ? waterfallState : poolState;
+      const nextOn = !current.on;
+      applyTargetPatch(target, { on: nextOn });
 
-    const slots = resolveSlotsForTarget(zoneTarget);
-    void sendBlePower({
-      slots,
-      on: nextOn,
-      protocol: bleConfig.protocol,
-      mode: transportMode,
-    });
-  }, [
-    applyTargetPatch,
-    bleConfig.protocol,
-    poolState,
-    resolveSlotsForTarget,
-    transportMode,
-    waterfallState,
-    zoneTarget,
-  ]);
+      void sendBlePower({
+        slots: resolveSlotsForTarget(target),
+        on: nextOn,
+        protocol: bleConfig.protocol,
+        mode: transportMode,
+      });
+    },
+    [
+      applyTargetPatch,
+      bleConfig.protocol,
+      poolState,
+      resolveSlotsForTarget,
+      transportMode,
+      waterfallState,
+      zoneTarget,
+    ],
+  );
 
   const handleChangeColor = useCallback(
     (color: RgbColor) => {
-      const { prev, next } = applyTargetPatch({ mode: 'color', color, on: true });
-      const slots = resolveSlotsForTarget(zoneTarget);
+      const { prev, next } = applyTargetPatch(zoneTarget, { mode: 'color', color, on: true });
       queueThrottledBleSync(zoneTarget, {
-        slots,
+        slots: resolveSlotsForTarget(zoneTarget),
         r: next.color.r,
         g: next.color.g,
         b: next.color.b,
@@ -266,10 +372,9 @@ export function App() {
 
   const handleChangeKelvin = useCallback(
     (kelvin: number) => {
-      const { prev, next } = applyTargetPatch({ mode: 'white', kelvin, on: true });
-      const slots = resolveSlotsForTarget(zoneTarget);
+      const { prev, next } = applyTargetPatch(zoneTarget, { mode: 'white', kelvin, on: true });
       queueThrottledBleWhite(zoneTarget, {
-        slots,
+        slots: resolveSlotsForTarget(zoneTarget),
         kelvin: next.kelvin,
         brightness: next.brightness,
         on: true,
@@ -282,11 +387,11 @@ export function App() {
   );
 
   const handleChangeBrightness = useCallback(
-    (brightness: number) => {
-      const { next } = applyTargetPatch({ brightness, on: true });
-      const slots = resolveSlotsForTarget(zoneTarget);
-      queueThrottledBleBrightness(zoneTarget, {
-        slots,
+    (brightness: number, explicitTarget?: ZoneTarget) => {
+      const target = explicitTarget ?? zoneTarget;
+      const { next } = applyTargetPatch(target, { brightness, on: true });
+      queueThrottledBleBrightness(target, {
+        slots: resolveSlotsForTarget(target),
         modeType: next.mode,
         color: next.color,
         kelvin: next.kelvin,
@@ -302,10 +407,13 @@ export function App() {
   const handleSelectEffect = useCallback(
     (effectId: number) => {
       triggerHaptic('light');
-      const { prev, next } = applyTargetPatch({ mode: 'effect', effectId, on: true });
-      const slots = resolveSlotsForTarget(zoneTarget);
+      const { prev, next } = applyTargetPatch(zoneTarget, {
+        mode: 'effect',
+        effectId,
+        on: true,
+      });
       void sendBleEffect({
-        slots,
+        slots: resolveSlotsForTarget(zoneTarget),
         effectId: next.effectId,
         effectSpeed: next.effectSpeed,
         brightness: next.brightness,
@@ -320,10 +428,13 @@ export function App() {
 
   const handleChangeEffectSpeed = useCallback(
     (effectSpeed: number) => {
-      const { next } = applyTargetPatch({ mode: 'effect', effectSpeed, on: true });
-      const slots = resolveSlotsForTarget(zoneTarget);
+      const { next } = applyTargetPatch(zoneTarget, {
+        mode: 'effect',
+        effectSpeed,
+        on: true,
+      });
       queueThrottledBleSpeed(zoneTarget, {
-        slots,
+        slots: resolveSlotsForTarget(zoneTarget),
         effectId: next.effectId,
         effectSpeed: next.effectSpeed,
         brightness: next.brightness,
@@ -348,10 +459,7 @@ export function App() {
   const handleAddHardwareTimer = useCallback(
     (draft: Omit<BleTimerSchedule, 'id'>) => {
       triggerHaptic('medium');
-      const created: BleTimerSchedule = {
-        ...draft,
-        id: `${Date.now()}`,
-      };
+      const created: BleTimerSchedule = { ...draft, id: `${Date.now()}` };
       const nextTimers = [...timers, created];
       setTimers(nextTimers);
       void saveBleTimers(resolveSlotsForTarget(zoneTarget), nextTimers, transportMode);
@@ -383,24 +491,96 @@ export function App() {
     setWaterfallState((w) => ({ ...w, mode: 'color', color, on }));
   }, []);
 
-  const handleQuickWhite = useCallback((kelvin: number) => {
-    setPoolState((p) => ({ ...p, mode: 'white', kelvin, on: true }));
-    setWaterfallState((w) => ({ ...w, mode: 'white', kelvin, on: true }));
-  }, []);
+  const handleToggleSwitch = useCallback(
+    async (deviceId: string) => {
+      triggerHaptic('light');
+      const target = switches.find((item) => item.id === deviceId);
+      if (!target) return;
 
-  const handleMasterOff = useCallback(() => {
+      const nextOn = !target.on;
+      setSwitches((prev) =>
+        prev.map((item) => (item.id === deviceId ? { ...item, on: nextOn } : item)),
+      );
+
+      const res = await sendEkazaSwitchCommand({
+        device: target,
+        nextOn,
+        config: tuyaConfig,
+        mode: transportMode,
+      });
+
+      if (!res.ok) {
+        setBannerError(res.error ?? `Falha ao acionar ${target.name}.`);
+      } else {
+        setBannerError(null);
+      }
+    },
+    [switches, transportMode, tuyaConfig],
+  );
+
+  const handleTriggerGatePulse = useCallback(async () => {
+    if (gateStatus === 'pulsing') return;
+    triggerHaptic('medium');
+    setBannerError(null);
+
+    const previousState = gateStatus;
+    setGateStatus('pulsing');
+
+    const result = await triggerPpaGatePulse(ppaConfig, transportMode);
+    if (!result.ok) {
+      setGateStatus(previousState);
+      setBannerError(result.error ?? 'Falha ao acionar o portão.');
+      return;
+    }
+
+    setTimeout(() => {
+      setGateStatus(previousState === 'open' ? 'closed' : 'open');
+      if (!result.simulated) {
+        setTimeout(() => refreshGateStatus(), 3000);
+      }
+    }, PPA_PULSE_DURATION_MS);
+  }, [gateStatus, ppaConfig, refreshGateStatus, transportMode]);
+
+  const handleMasterOff = useCallback(async () => {
     triggerHaptic('heavy');
+    setBannerError(null);
     setPoolState((p) => ({ ...p, on: false }));
     setWaterfallState((w) => ({ ...w, on: false }));
+
     void sendBlePower({
       slots: resolveSlotsForTarget('all'),
       on: false,
       protocol: bleConfig.protocol,
       mode: transportMode,
     });
-  }, [bleConfig.protocol, resolveSlotsForTarget, transportMode]);
 
-  const connectedCount = getConnectedBleSlots().length;
+    const activeSwitches = switches.filter((item) => item.on);
+    setSwitches((prev) => prev.map((item) => ({ ...item, on: false })));
+
+    await Promise.allSettled(
+      activeSwitches.map((device) =>
+        sendEkazaSwitchCommand({
+          device,
+          nextOn: false,
+          config: tuyaConfig,
+          mode: transportMode,
+        }),
+      ),
+    );
+  }, [bleConfig.protocol, resolveSlotsForTarget, switches, transportMode, tuyaConfig]);
+
+  const handleAssignSwitchDevice = useCallback(
+    (switchId: string, tuyaDeviceId: string, dpCode?: string) => {
+      setSwitches((prev) =>
+        prev.map((item) =>
+          item.id === switchId
+            ? { ...item, tuyaDeviceId, ...(dpCode ? { dpCode } : {}) }
+            : item,
+        ),
+      );
+    },
+    [],
+  );
 
   return (
     <IosTestBench
@@ -412,38 +592,17 @@ export function App() {
       onQuickPoolColor={handleQuickPoolColor}
       poolOn={poolState.on}
     >
-      <div className="flex h-full w-full flex-col bg-[var(--bg-base)] text-[var(--ink-primary)]">
-        {/* Aura Industrial Header */}
+      <div className="relative flex h-full w-full flex-col bg-[var(--bg-base)] text-[var(--ink-primary)]">
+        <SplashOverlay />
+
+        {/* Architectural Header */}
         <header
           className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-base)] px-4 pb-3"
           style={{ paddingTop: 'calc(var(--sat) + 6px)' }}
         >
-          <div>
-            <h1 className="type-hero text-[var(--ink-primary)]">CASA · OS</h1>
-            <button
-              type="button"
-              onClick={() => setActiveTab('bluetooth')}
-              className="mt-1 flex items-center gap-1.5 text-left"
-            >
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{
-                  backgroundColor:
-                    transportMode === 'mock'
-                      ? 'var(--accent-signal)'
-                      : connectedCount > 0
-                        ? 'var(--accent-ok)'
-                        : 'var(--ink-muted)',
-                }}
-              />
-              <span className="type-mono text-[var(--ink-secondary)]">
-                {transportMode === 'mock'
-                  ? 'Simulação · LEDs'
-                  : connectedCount > 0
-                    ? `${connectedCount} LED Conectado`
-                    : 'Bluetooth Desconectado'}
-              </span>
-            </button>
+          <div className="flex items-center gap-2.5">
+            <BrandMark size={30} />
+            <span className="type-hero tracking-[0.06em] text-[var(--ink-primary)]">CASA</span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -461,18 +620,51 @@ export function App() {
 
             <button
               type="button"
-              onClick={handleMasterOff}
+              onClick={() => void handleMasterOff()}
               aria-label="Desligar tudo"
               className="ios-tap touch-target flex h-11 items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 text-[12px] font-medium text-[var(--ink-primary)]"
             >
               <Power className="h-3.5 w-3.5 text-[var(--accent-signal)]" />
-              <span>Desligar</span>
+              <span>Tudo Off</span>
             </button>
           </div>
         </header>
 
-        {/* Scrollable Screen Body */}
+        {/* Scrollable Body */}
         <main className="scrollbar-none flex-1 overflow-y-auto px-4 pt-3.5 pb-4">
+          {bannerError && (
+            <div className="mb-3 flex items-center justify-between rounded-[14px] border border-[rgba(239,68,68,0.35)] bg-[rgba(239,68,68,0.12)] px-3.5 py-2.5 text-[12px] text-[var(--ink-primary)]">
+              <span className="pr-2">{bannerError}</span>
+              <button
+                type="button"
+                onClick={() => setBannerError(null)}
+                className="type-meta shrink-0 text-[var(--ink-secondary)]"
+              >
+                OK
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'home' && (
+            <HomeView
+              pool={poolState}
+              waterfall={waterfallState}
+              bleConnections={bleConnections}
+              switches={switches}
+              selectedRoom={selectedRoom}
+              onSelectRoom={setSelectedRoom}
+              onToggleSwitch={(id) => void handleToggleSwitch(id)}
+              onTogglePoolPower={() => handleTogglePower('all')}
+              onChangePoolBrightness={(b) => handleChangeBrightness(b, 'all')}
+              onOpenLightsTab={() => {
+                triggerHaptic('light');
+                setActiveTab('lights');
+              }}
+              gateStatus={gateStatus}
+              onTriggerGatePulse={() => void handleTriggerGatePulse()}
+            />
+          )}
+
           {activeTab === 'lights' && (
             <LightStudioView
               zoneTarget={zoneTarget}
@@ -483,10 +675,10 @@ export function App() {
               transportMode={transportMode}
               sleepSecondsLeft={sleepSecondsLeft}
               timers={timers}
-              onTogglePower={handleTogglePower}
+              onTogglePower={() => handleTogglePower()}
               onChangeColor={handleChangeColor}
               onChangeKelvin={handleChangeKelvin}
-              onChangeBrightness={handleChangeBrightness}
+              onChangeBrightness={(b) => handleChangeBrightness(b)}
               onSelectEffect={handleSelectEffect}
               onChangeEffectSpeed={handleChangeEffectSpeed}
               onStartSleepTimer={handleStartSleepTimer}
@@ -495,33 +687,52 @@ export function App() {
               onDeleteHardwareTimer={handleDeleteHardwareTimer}
               onClearHardwareTimers={handleClearHardwareTimers}
               onSyncClock={handleSyncClock}
-              onGoToBluetooth={() => setActiveTab('bluetooth')}
+              onGoToDevices={() => setActiveTab('devices')}
             />
           )}
 
-          {activeTab === 'bluetooth' && (
-            <BluetoothView
+          {activeTab === 'devices' && (
+            <DevicesView
               transportMode={transportMode}
               onChangeTransportMode={setTransportMode}
               bleConfig={bleConfig}
               onUpdateBleConfig={updateBleConfig}
               bleConnections={bleConnections}
-              poolOn={poolState.on}
-              onQuickPoolColor={handleQuickPoolColor}
-              onQuickWhite={handleQuickWhite}
+              ppaConfig={ppaConfig}
+              onUpdatePpaConfig={updatePpaConfig}
+              onRefreshGateStatus={refreshGateStatus}
+              tuyaConfig={tuyaConfig}
+              onUpdateTuyaConfig={updateTuyaConfig}
+              switches={switches}
+              onAssignSwitchDevice={handleAssignSwitchDevice}
             />
           )}
         </main>
 
-        {/* Minimal 2-Tab Bottom Bar */}
+        {/* Bottom 3-Tab Bar */}
         <nav
           aria-label="Navegação principal"
-          className="grid shrink-0 grid-cols-2 border-t border-[var(--border-hairline)] bg-[var(--scrim-surface)] px-4 backdrop-blur-md"
+          className="grid shrink-0 grid-cols-3 border-t border-[var(--border-hairline)] bg-[var(--scrim-surface)] px-2 backdrop-blur-md"
           style={{
             height: 'calc(56px + var(--sab))',
             paddingBottom: 'var(--sab)',
           }}
         >
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light');
+              setActiveTab('home');
+            }}
+            className="ios-tap touch-target flex flex-col items-center justify-center gap-0.5"
+            style={{
+              color: activeTab === 'home' ? 'var(--ink-primary)' : 'var(--ink-muted)',
+            }}
+          >
+            <Home className="h-5 w-5" />
+            <span className="text-[11px] font-medium">Início</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -541,15 +752,15 @@ export function App() {
             type="button"
             onClick={() => {
               triggerHaptic('light');
-              setActiveTab('bluetooth');
+              setActiveTab('devices');
             }}
             className="ios-tap touch-target flex flex-col items-center justify-center gap-0.5"
             style={{
-              color: activeTab === 'bluetooth' ? 'var(--ink-primary)' : 'var(--ink-muted)',
+              color: activeTab === 'devices' ? 'var(--ink-primary)' : 'var(--ink-muted)',
             }}
           >
-            <Bluetooth className="h-5 w-5" />
-            <span className="text-[11px] font-medium">Bluetooth</span>
+            <SlidersHorizontal className="h-5 w-5" />
+            <span className="text-[11px] font-medium">Dispositivos</span>
           </button>
         </nav>
       </div>
