@@ -1,21 +1,30 @@
-import { useState } from 'react';
-import { Bluetooth, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { Bluetooth, CheckCircle2, Power, RefreshCw, ShieldCheck } from 'lucide-react';
 import type {
   BleDeviceInfo,
   BleProtocolId,
+  BleScannedDevice,
   BleZoneSlot,
   HouseSwitchDevice,
   IllumiBleConfig,
   PpaConfig,
+  RgbColor,
   TransportMode,
   TuyaConfig,
 } from '../types/devices';
 import {
   BLE_PROTOCOLS,
   connectBleSlot,
+  connectNativeBleById,
   disconnectBleSlot,
   isBleSupported,
   selectBleCharacteristic,
+  sendBlePower,
+  sendBleRgb,
+  shortUuid,
+  startSmartNativeBleScan,
+  stopSmartNativeBleScan,
 } from '../services/illumiBle';
 import { listPpaDevices } from '../services/ppaContatto';
 
@@ -25,6 +34,8 @@ interface ConnectionsViewProps {
   bleConfig: IllumiBleConfig;
   onUpdateBleConfig: (patch: Partial<IllumiBleConfig>) => void;
   bleConnections: Record<BleZoneSlot, BleDeviceInfo | null>;
+  poolOn: boolean;
+  onQuickPoolColor: (color: RgbColor, on: boolean) => void;
   tuyaConfig: TuyaConfig;
   onUpdateTuyaConfig: (patch: Partial<TuyaConfig>) => void;
   ppaConfig: PpaConfig;
@@ -39,6 +50,8 @@ export function ConnectionsView({
   bleConfig,
   onUpdateBleConfig,
   bleConnections,
+  poolOn,
+  onQuickPoolColor,
   tuyaConfig,
   onUpdateTuyaConfig,
   ppaConfig,
@@ -46,7 +59,12 @@ export function ConnectionsView({
   switches,
   onUpdateSwitchDeviceId,
 }: ConnectionsViewProps) {
+  const isNative = Capacitor.isNativePlatform();
   const [connectingSlot, setConnectingSlot] = useState<BleZoneSlot | null>(null);
+  const [scannerSlot, setScannerSlot] = useState<BleZoneSlot | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scannedDevices, setScannedDevices] = useState<BleScannedDevice[]>([]);
+  const [hideNoise, setHideNoise] = useState(true);
   const [bleError, setBleError] = useState<string | null>(null);
   const [ppaStatusText, setPpaStatusText] = useState<string | null>(null);
   const [testingPpa, setTestingPpa] = useState(false);
@@ -56,7 +74,39 @@ export function ConnectionsView({
   const bleReady = Boolean(bleConnections.pool || bleConnections.waterfall);
   const bleSupported = isBleSupported();
 
-  const handleConnectSlot = async (slot: BleZoneSlot) => {
+  useEffect(() => {
+    return () => {
+      void stopSmartNativeBleScan();
+    };
+  }, []);
+
+  const startNativeScannerForSlot = async (slot: BleZoneSlot) => {
+    setScannerSlot(slot);
+    setScannedDevices([]);
+    setScanning(true);
+    setBleError(null);
+    try {
+      await startSmartNativeBleScan(
+        (devices) => setScannedDevices(devices),
+        () => setScanning(false),
+      );
+    } catch (err) {
+      setScanning(false);
+      setBleError(err instanceof Error ? err.message : 'Erro ao iniciar scanner Bluetooth.');
+    }
+  };
+
+  const handleStopScanner = () => {
+    setScanning(false);
+    void stopSmartNativeBleScan();
+  };
+
+  const handlePairButton = async (slot: BleZoneSlot) => {
+    if (isNative) {
+      await startNativeScannerForSlot(slot);
+      return;
+    }
+
     setConnectingSlot(slot);
     setBleError(null);
     try {
@@ -64,14 +114,65 @@ export function ConnectionsView({
       onUpdateBleConfig({
         protocol: info.protocol,
         ...(slot === 'pool'
-          ? { lastPoolDeviceName: info.name }
-          : { lastWaterfallDeviceName: info.name }),
+          ? { lastPoolDeviceName: info.name, lastPoolDeviceId: info.id }
+          : { lastWaterfallDeviceName: info.name, lastWaterfallDeviceId: info.id }),
       });
     } catch (err) {
       setBleError(err instanceof Error ? err.message : 'Falha ao parear controlador BLE.');
     } finally {
       setConnectingSlot(null);
     }
+  };
+
+  const handleConnectScannedDevice = async (
+    slot: BleZoneSlot,
+    deviceId: string,
+    deviceName: string,
+  ) => {
+    setConnectingSlot(slot);
+    setScanning(false);
+    setBleError(null);
+    try {
+      const info = await connectNativeBleById(slot, deviceId, deviceName, bleConfig.protocol);
+      setScannerSlot(null);
+      onUpdateBleConfig({
+        protocol: info.protocol,
+        ...(slot === 'pool'
+          ? { lastPoolDeviceName: info.name, lastPoolDeviceId: info.id }
+          : { lastWaterfallDeviceName: info.name, lastWaterfallDeviceId: info.id }),
+      });
+    } catch (err) {
+      setBleError(err instanceof Error ? err.message : 'Falha ao conectar neste dispositivo BLE.');
+    } finally {
+      setConnectingSlot(null);
+    }
+  };
+
+  const handleQuickTestPower = async () => {
+    const nextOn = !poolOn;
+    onQuickPoolColor({ r: 0, g: 180, b: 255 }, nextOn);
+    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
+    await sendBlePower({
+      slots,
+      on: nextOn,
+      protocol: bleConfig.protocol,
+      mode: transportMode,
+    });
+  };
+
+  const handleQuickTestColor = async (color: RgbColor) => {
+    onQuickPoolColor(color, true);
+    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
+    await sendBleRgb({
+      slots,
+      r: color.r,
+      g: color.g,
+      b: color.b,
+      on: true,
+      sendPowerFirst: true,
+      protocol: bleConfig.protocol,
+      mode: transportMode,
+    });
   };
 
   const handleTestPpa = async () => {
@@ -90,7 +191,21 @@ export function ConnectionsView({
     }
   };
 
-  const renderBleSlotCard = (slot: BleZoneSlot, title: string, lastHint: string) => {
+  const filteredScanDevices = hideNoise
+    ? scannedDevices.filter(
+        (d) =>
+          d.alreadyConnected ||
+          d.isLikelyLed ||
+          (d.hasName && !d.isAppleBeacon),
+      )
+    : scannedDevices;
+
+  const renderBleSlotCard = (
+    slot: BleZoneSlot,
+    title: string,
+    lastName: string,
+    lastId: string,
+  ) => {
     const conn = bleConnections[slot];
     const busy = connectingSlot === slot;
 
@@ -100,7 +215,7 @@ export function ConnectionsView({
           <div className="min-w-0">
             <div className="type-tile text-[var(--ink-primary)]">{title}</div>
             <div className="type-meta mt-0.5 truncate text-[var(--ink-secondary)]">
-              {conn ? conn.name : lastHint ? `Último: ${lastHint}` : 'Não pareado'}
+              {conn ? conn.name : lastName ? `Último: ${lastName}` : 'Não pareado'}
             </div>
           </div>
 
@@ -113,14 +228,32 @@ export function ConnectionsView({
               Desconectar
             </button>
           ) : (
-            <button
-              type="button"
-              disabled={busy || !bleSupported}
-              onClick={() => void handleConnectSlot(slot)}
-              className="ios-tap touch-target shrink-0 rounded-[var(--radius-pill)] border border-[var(--border-active)] bg-[var(--bg-control)] px-3.5 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-45"
-            >
-              {busy ? 'Pareando...' : 'Parear'}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {isNative && lastId && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleConnectScannedDevice(
+                      slot,
+                      lastId,
+                      lastName || 'illumiHome BLE',
+                    )
+                  }
+                  className="ios-tap touch-target rounded-[var(--radius-pill)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-45"
+                >
+                  Reconectar
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy || !bleSupported}
+                onClick={() => void handlePairButton(slot)}
+                className="ios-tap touch-target rounded-[var(--radius-pill)] border border-[var(--border-active)] bg-[var(--bg-control)] px-3.5 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                {busy ? 'Conectando...' : 'Parear'}
+              </button>
+            </div>
           )}
         </div>
 
@@ -230,16 +363,131 @@ export function ConnectionsView({
 
         {!bleSupported && (
           <p className="type-meta mb-3 rounded-[12px] border border-[rgba(245,166,35,0.3)] bg-[rgba(245,166,35,0.1)] p-2.5 text-[var(--accent-filament)]">
-            Bluetooth Web indisponível neste navegador. Use Opera/Chrome no Windows ou o CasaOS.ipa no iPhone.
+            Bluetooth Web indisponível neste navegador. Use o CasaOS.ipa no iPhone.
           </p>
         )}
 
         {bleError && <p className="type-meta mb-3 text-[var(--accent-danger)]">{bleError}</p>}
 
         <div className="flex flex-col gap-2.5">
-          {renderBleSlotCard('pool', 'Piscina (2×35W)', bleConfig.lastPoolDeviceName)}
-          {renderBleSlotCard('waterfall', 'Cascata (1m)', bleConfig.lastWaterfallDeviceName)}
+          {renderBleSlotCard(
+            'pool',
+            'Piscina (2×35W)',
+            bleConfig.lastPoolDeviceName,
+            bleConfig.lastPoolDeviceId,
+          )}
+          {renderBleSlotCard(
+            'waterfall',
+            'Cascata (1m)',
+            bleConfig.lastWaterfallDeviceName,
+            bleConfig.lastWaterfallDeviceId,
+          )}
         </div>
+
+        {/* Inline Smart Native iOS BLE Scanner */}
+        {isNative && scannerSlot && (
+          <div className="mt-3 rounded-[16px] border border-[var(--border-active)] bg-[var(--bg-base)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="type-tile text-[var(--ink-primary)]">
+                  Scanner BLE · {scannerSlot === 'pool' ? 'Piscina' : 'Cascata'}
+                </div>
+                <p className="type-meta mt-0.5 text-[var(--ink-secondary)]">
+                  Feche o app illumiHome para liberar o LED, ou conecte se aparecer como Conectado no iOS.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={
+                  scanning
+                    ? handleStopScanner
+                    : () => void startNativeScannerForSlot(scannerSlot)
+                }
+                className="ios-tap touch-target flex shrink-0 items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--border-active)] bg-[var(--bg-elevated)] px-3 text-[12px] font-medium text-[var(--ink-primary)]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                <span>{scanning ? 'Parar' : 'Buscar'}</span>
+              </button>
+            </div>
+
+            <div className="mt-2.5 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setHideNoise((prev) => !prev)}
+                className={`ios-tap min-h-[34px] rounded-[var(--radius-pill)] border px-3 text-[11px] font-medium ${
+                  hideNoise
+                    ? 'border-[var(--border-active)] bg-[var(--bg-control)] text-[var(--ink-primary)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]'
+                }`}
+              >
+                {hideNoise ? 'Filtrar ruído (ocultar Unknown)' : 'Mostrando todos'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleStopScanner();
+                  setScannerSlot(null);
+                }}
+                className="type-mono min-h-[34px] px-2 text-[var(--ink-muted)]"
+              >
+                Fechar
+              </button>
+            </div>
+
+            <div className="mt-2.5 flex max-h-[240px] flex-col gap-2 overflow-y-auto">
+              {filteredScanDevices.length === 0 ? (
+                <div className="rounded-[12px] border border-dashed border-[var(--border-hairline)] p-3 text-center text-[12px] text-[var(--ink-secondary)]">
+                  {scanning
+                    ? 'Buscando controladoras LED próximas...'
+                    : 'Nenhum LED nomeado encontrado. Toque em "Filtrar ruído" para ver todos os aparelhos próximos.'}
+                </div>
+              ) : (
+                filteredScanDevices.map((dev) => (
+                  <div
+                    key={dev.deviceId}
+                    className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="type-tile truncate text-[var(--ink-primary)]">
+                          {dev.name}
+                        </span>
+                        {dev.alreadyConnected && (
+                          <span className="type-mono shrink-0 rounded-[999px] bg-[rgba(0,180,255,0.16)] px-1.5 py-0.5 text-[#00B4FF]">
+                            Conectado iOS
+                          </span>
+                        )}
+                        {!dev.alreadyConnected && dev.isLikelyLed && (
+                          <span className="type-mono shrink-0 rounded-[999px] bg-[rgba(48,209,88,0.16)] px-1.5 py-0.5 text-[#30D158]">
+                            LED
+                          </span>
+                        )}
+                      </div>
+                      <div className="type-mono mt-0.5 truncate text-[var(--ink-muted)]">
+                        {dev.rssi !== null ? `${dev.rssi} dBm` : 'Sinal N/D'}
+                        {dev.uuids.length > 0
+                          ? ` · ${dev.uuids.map(shortUuid).join(',')}`
+                          : ''}
+                        {` · ${dev.deviceId.slice(0, 6)}`}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={connectingSlot === scannerSlot}
+                      onClick={() =>
+                        void handleConnectScannedDevice(scannerSlot, dev.deviceId, dev.name)
+                      }
+                      className="ios-tap touch-target shrink-0 rounded-[var(--radius-pill)] border border-[var(--border-active)] bg-[var(--bg-control)] px-3 text-[12px] font-medium text-[var(--ink-primary)]"
+                    >
+                      Conectar
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="mt-3">
           <span className="type-mono text-[var(--ink-secondary)]">Protocolo BLE illumiHome</span>
@@ -262,6 +510,45 @@ export function ConnectionsView({
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* Quick Protocol Verification Strip */}
+        <div className="mt-3 border-t border-[var(--border-hairline)] pt-3">
+          <span className="type-mono text-[var(--ink-secondary)]">Teste Rápido de Protocolo</span>
+          <div className="mt-2 grid grid-cols-4 gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleQuickTestPower()}
+              className="ios-tap touch-target flex items-center justify-center gap-1 rounded-[10px] border border-[var(--border-active)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--ink-primary)]"
+            >
+              <Power className="h-3 w-3" />
+              <span>{poolOn ? 'OFF' : 'ON'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleQuickTestColor({ r: 255, g: 38, b: 38 })}
+              className="ios-tap touch-target flex items-center justify-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium"
+            >
+              <span className="h-2 w-2 rounded-full bg-[#FF2626]" />
+              <span>Verm</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleQuickTestColor({ r: 0, g: 140, b: 255 })}
+              className="ios-tap touch-target flex items-center justify-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium"
+            >
+              <span className="h-2 w-2 rounded-full bg-[#008CFF]" />
+              <span>Azul</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleQuickTestColor({ r: 0, g: 224, b: 120 })}
+              className="ios-tap touch-target flex items-center justify-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium"
+            >
+              <span className="h-2 w-2 rounded-full bg-[#00E078]" />
+              <span>Verde</span>
+            </button>
           </div>
         </div>
       </section>

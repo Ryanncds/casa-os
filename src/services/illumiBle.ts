@@ -1,10 +1,16 @@
 import { Capacitor } from '@capacitor/core';
-import { BleClient, type BleService } from '@capacitor-community/bluetooth-le';
+import {
+  BleClient,
+  type BleDevice,
+  type BleService,
+  type ScanResult,
+} from '@capacitor-community/bluetooth-le';
 import type {
   BleCharacteristicRef,
   BleDeviceInfo,
   BleLogEntry,
   BleProtocolId,
+  BleScannedDevice,
   BleZoneSlot,
   IllumiBleConfig,
   TransportMode,
@@ -18,7 +24,9 @@ export const DEFAULT_ILLUMI_BLE_CONFIG: IllumiBleConfig = {
   syncZones: true,
   protocol: 'elk-bledom',
   lastPoolDeviceName: '',
+  lastPoolDeviceId: '',
   lastWaterfallDeviceName: '',
+  lastWaterfallDeviceId: '',
 };
 
 export interface BleProtocolMeta {
@@ -37,20 +45,60 @@ export const BLE_PROTOCOLS: readonly BleProtocolMeta[] = [
 export const KNOWN_LED_SERVICE_UUIDS: readonly string[] = [
   '0000fff0-0000-1000-8000-00805f9b34fb',
   '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000ae00-0000-1000-8000-00805f9b34fb',
   '0000ffe5-0000-1000-8000-00805f9b34fb',
   '0000ffe0-0000-1000-8000-00805f9b34fb',
   '0000ffd5-0000-1000-8000-00805f9b34fb',
   '0000ffff-0000-1000-8000-00805f9b34fb',
+  '0000ffb0-0000-1000-8000-00805f9b34fb',
+  '0000ff00-0000-1000-8000-00805f9b34fb',
   '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+];
+
+const KNOWN_LED_SHORT_SERVICES = new Set([
+  'fff0',
+  'ae30',
+  'ae00',
+  'ffe5',
+  'ffe0',
+  'ffd5',
+  'ffff',
+  'ffb0',
+  'ff00',
+  '6e400001',
+]);
+
+const LED_NAME_KEYWORDS: readonly string[] = [
+  'illumi',
+  'elk',
+  'bledom',
+  'triones',
+  'led',
+  'magic',
+  'qhm',
+  'melk',
+  'lotus',
+  'rgb',
+  'pool',
+  'lamp',
+  'light',
+  'zengge',
+  'bj_led',
+  'ihome',
+  'strip',
+  'ble',
 ];
 
 const PREFERRED_WRITE_CHAR_SHORTS: readonly string[] = [
   'fff3',
   'ae01',
+  'ae02',
   'ffe9',
   'ffd9',
   'ff01',
+  'ff02',
   'ffe1',
+  'ffb2',
   '6e400002',
 ];
 
@@ -141,8 +189,9 @@ const connectionListeners = new Set<
 >();
 
 let nativeInitialized = false;
+let scanStopTimer: ReturnType<typeof setTimeout> | null = null;
 
-function shortUuid(uuid: string): string {
+export function shortUuid(uuid: string): string {
   const clean = uuid.toLowerCase();
   if (clean.startsWith('0000') && clean.endsWith('-0000-1000-8000-00805f9b34fb')) {
     return clean.slice(4, 8).toUpperCase();
@@ -292,11 +341,11 @@ function pickBestCharacteristic(
   const cShort = shortUuid(chosen.charUuid).toLowerCase();
 
   let detectedProtocol: BleProtocolId = fallbackProtocol;
-  if (sShort === 'ae30' || cShort === 'ae01') {
+  if (sShort === 'ae30' || sShort === 'ae00' || cShort === 'ae01' || cShort === 'ae02') {
     detectedProtocol = 'hilighting-7e';
   } else if (sShort === 'ffd5' || sShort === 'ffe5' || cShort === 'ffd9' || cShort === 'ffe9') {
     detectedProtocol = 'triones';
-  } else if (sShort === 'ffff' || cShort === 'ff01') {
+  } else if (sShort === 'ffff' || cShort === 'ff01' || cShort === 'ff02') {
     detectedProtocol = 'zengge-ble';
   } else if (sShort === 'fff0' || cShort === 'fff3') {
     detectedProtocol = 'elk-bledom';
@@ -307,6 +356,127 @@ function pickBestCharacteristic(
 
 function charKey(serviceUuid: string, charUuid: string): string {
   return `${serviceUuid.toLowerCase()}::${charUuid.toLowerCase()}`;
+}
+
+async function ensureNativeInitialized(): Promise<void> {
+  if (!nativeInitialized) {
+    await BleClient.initialize();
+    nativeInitialized = true;
+  }
+}
+
+function isLikelyLedDevice(name: string, uuids: readonly string[]): boolean {
+  const lowerName = name.toLowerCase();
+  if (LED_NAME_KEYWORDS.some((kw) => lowerName.includes(kw))) {
+    return true;
+  }
+  return uuids.some((u) => KNOWN_LED_SHORT_SERVICES.has(shortUuid(u).toLowerCase()));
+}
+
+function isAppleManufacturerData(manufacturerData?: Record<string, DataView>): boolean {
+  if (!manufacturerData) return false;
+  return Object.keys(manufacturerData).some((key) => {
+    const lower = key.toLowerCase();
+    return lower === '76' || lower === '0x004c' || lower === '004c' || lower === '4c';
+  });
+}
+
+function sortScannedDevices(list: BleScannedDevice[]): BleScannedDevice[] {
+  return [...list].sort((a, b) => {
+    if (a.alreadyConnected !== b.alreadyConnected) return a.alreadyConnected ? -1 : 1;
+    if (a.isLikelyLed !== b.isLikelyLed) return a.isLikelyLed ? -1 : 1;
+    if (a.hasName !== b.hasName) return a.hasName ? -1 : 1;
+    const rssiA = a.rssi ?? -127;
+    const rssiB = b.rssi ?? -127;
+    return rssiB - rssiA;
+  });
+}
+
+export async function stopSmartNativeBleScan(): Promise<void> {
+  if (scanStopTimer) {
+    clearTimeout(scanStopTimer);
+    scanStopTimer = null;
+  }
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    await BleClient.stopLEScan();
+  } catch {
+    // Ignore if scan was not running
+  }
+}
+
+export async function startSmartNativeBleScan(
+  onUpdate: (devices: BleScannedDevice[]) => void,
+  onFinished: () => void,
+  durationMs = 9000,
+): Promise<void> {
+  if (!Capacitor.isNativePlatform()) {
+    onFinished();
+    return;
+  }
+
+  await stopSmartNativeBleScan();
+  await ensureNativeInitialized();
+
+  const discoveredMap = new Map<string, BleScannedDevice>();
+
+  // 1. Query peripherals already connected in iOS (e.g., held by illumiHome or Settings)
+  try {
+    const connected: BleDevice[] = await BleClient.getConnectedDevices([...KNOWN_LED_SERVICE_UUIDS]);
+    for (const dev of connected) {
+      const rawName = (dev.name ?? '').trim();
+      const uuids = Array.isArray(dev.uuids) ? dev.uuids : [];
+      discoveredMap.set(dev.deviceId, {
+        deviceId: dev.deviceId,
+        name: rawName || 'Controladora LED (Conectada no iOS)',
+        hasName: rawName.length > 0,
+        rssi: -35,
+        uuids,
+        isLikelyLed: true,
+        alreadyConnected: true,
+        isAppleBeacon: false,
+      });
+    }
+    if (discoveredMap.size > 0) {
+      onUpdate(sortScannedDevices(Array.from(discoveredMap.values())));
+    }
+  } catch {
+    // Continue to active scan even if getConnectedDevices fails
+  }
+
+  // 2. Active LE scan capturing localName, RSSI, advertised UUIDs, and manufacturer data
+  await BleClient.requestLEScan({ allowDuplicates: true }, (result: ScanResult) => {
+    const dev = result.device;
+    const existing = discoveredMap.get(dev.deviceId);
+    const rawName = (result.localName ?? dev.name ?? existing?.name ?? '').trim();
+    const hasName = rawName.length > 0 && rawName !== 'Dispositivo sem nome';
+    const nextUuids = Array.from(
+      new Set([...(existing?.uuids ?? []), ...(result.uuids ?? dev.uuids ?? [])]),
+    );
+    const rssi =
+      typeof result.rssi === 'number' && result.rssi < 0 ? result.rssi : (existing?.rssi ?? null);
+    const apple = (existing?.isAppleBeacon ?? false) || isAppleManufacturerData(result.manufacturerData);
+    const likelyLed =
+      (existing?.alreadyConnected ?? false) || isLikelyLedDevice(rawName, nextUuids);
+
+    discoveredMap.set(dev.deviceId, {
+      deviceId: dev.deviceId,
+      name: hasName ? rawName : 'Dispositivo sem nome',
+      hasName,
+      rssi,
+      uuids: nextUuids,
+      isLikelyLed: likelyLed,
+      alreadyConnected: existing?.alreadyConnected ?? false,
+      isAppleBeacon: apple,
+    });
+
+    onUpdate(sortScannedDevices(Array.from(discoveredMap.values())));
+  });
+
+  scanStopTimer = setTimeout(() => {
+    scanStopTimer = null;
+    void stopSmartNativeBleScan().finally(onFinished);
+  }, durationMs);
 }
 
 export async function disconnectBleSlot(slot: BleZoneSlot): Promise<void> {
@@ -345,92 +515,129 @@ export async function disconnectBleSlot(slot: BleZoneSlot): Promise<void> {
   }
 }
 
+export async function connectNativeBleById(
+  slot: BleZoneSlot,
+  deviceId: string,
+  deviceName: string,
+  preferredProtocol: BleProtocolId,
+): Promise<BleDeviceInfo> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Conexão direta por ID só está disponível no app iOS.');
+  }
+
+  await stopSmartNativeBleScan();
+  await disconnectBleSlot(slot);
+  await ensureNativeInitialized();
+
+  const start = performance.now();
+
+  await BleClient.connect(deviceId, () => {
+    activeBackends[slot] = null;
+    bleConnections[slot] = null;
+    slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+    emitConnections();
+    pushBleLog({
+      target: deviceName || 'illumiHome BLE',
+      charShort: '—',
+      hexFrame: 'LINK LOST',
+      latencyMs: 0,
+      ok: false,
+      transport: 'ble',
+      note: 'Conexão BLE encerrada',
+    });
+  });
+
+  const services: BleService[] = await BleClient.getServices(deviceId);
+  const refs: BleCharacteristicRef[] = [];
+  const noRespMap = new Map<string, boolean>();
+
+  for (const svc of services) {
+    for (const ch of svc.characteristics) {
+      if (ch.properties.writeWithoutResponse || ch.properties.write) {
+        const sShort = shortUuid(svc.uuid);
+        const cShort = shortUuid(ch.uuid);
+        refs.push({
+          serviceUuid: svc.uuid,
+          charUuid: ch.uuid,
+          label: `${sShort} → ${cShort}`,
+        });
+        noRespMap.set(charKey(svc.uuid, ch.uuid), ch.properties.writeWithoutResponse);
+      }
+    }
+  }
+
+  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
+  if (!chosen) {
+    await BleClient.disconnect(deviceId).catch(() => undefined);
+    throw new Error(
+      'Este dispositivo não expõe serviço de escrita LED. Tente outro item da lista.',
+    );
+  }
+
+  activeBackends[slot] = {
+    kind: 'native',
+    deviceId,
+    supportsNoResponse: noRespMap.get(charKey(chosen.serviceUuid, chosen.charUuid)) ?? true,
+  };
+
+  const cleanName =
+    deviceName && deviceName !== 'Dispositivo sem nome'
+      ? deviceName
+      : `LED ${shortUuid(chosen.serviceUuid)}`;
+
+  const info: BleDeviceInfo = {
+    id: deviceId,
+    name: cleanName,
+    serviceUuid: chosen.serviceUuid,
+    writeCharUuid: chosen.charUuid,
+    discoveredChars: refs,
+    protocol: detectedProtocol,
+    connected: true,
+  };
+
+  bleConnections[slot] = info;
+  emitConnections();
+
+  pushBleLog({
+    target: info.name,
+    charShort: shortUuid(chosen.charUuid),
+    hexFrame: `GATT ${chosen.label}`,
+    latencyMs: Math.max(1, Math.round(performance.now() - start)),
+    ok: true,
+    transport: 'ble',
+    note: `${refs.length} char(s) · ${detectedProtocol}`,
+  });
+
+  return info;
+}
+
 export async function connectBleSlot(
   slot: BleZoneSlot,
   preferredProtocol: BleProtocolId,
 ): Promise<BleDeviceInfo> {
   if (!isBleSupported()) {
-    throw new Error('Bluetooth Web indisponível neste navegador. Use Opera/Chrome ou o CasaOS.ipa no iPhone.');
+    throw new Error(
+      'Bluetooth Web indisponível neste navegador. Use Opera/Chrome ou o CasaOS.ipa no iPhone.',
+    );
   }
 
   await disconnectBleSlot(slot);
   const start = performance.now();
 
   if (Capacitor.isNativePlatform()) {
-    if (!nativeInitialized) {
-      await BleClient.initialize();
-      nativeInitialized = true;
-    }
-
+    await ensureNativeInitialized();
     const picked = await BleClient.requestDevice({
       optionalServices: [...KNOWN_LED_SERVICE_UUIDS],
       displayMode: 'list',
     });
-
-    await BleClient.connect(picked.deviceId, () => {
-      activeBackends[slot] = null;
-      bleConnections[slot] = null;
-      emitConnections();
-    });
-
-    const services: BleService[] = await BleClient.getServices(picked.deviceId);
-    const refs: BleCharacteristicRef[] = [];
-    const noRespMap = new Map<string, boolean>();
-
-    for (const svc of services) {
-      for (const ch of svc.characteristics) {
-        if (ch.properties.writeWithoutResponse || ch.properties.write) {
-          const sShort = shortUuid(svc.uuid);
-          const cShort = shortUuid(ch.uuid);
-          refs.push({
-            serviceUuid: svc.uuid,
-            charUuid: ch.uuid,
-            label: `${sShort} → ${cShort}`,
-          });
-          noRespMap.set(charKey(svc.uuid, ch.uuid), ch.properties.writeWithoutResponse);
-        }
-      }
-    }
-
-    const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
-    if (!chosen) {
-      await BleClient.disconnect(picked.deviceId).catch(() => undefined);
-      throw new Error('Nenhuma característica GATT de escrita encontrada neste dispositivo BLE.');
-    }
-
-    activeBackends[slot] = {
-      kind: 'native',
-      deviceId: picked.deviceId,
-      supportsNoResponse: noRespMap.get(charKey(chosen.serviceUuid, chosen.charUuid)) ?? true,
-    };
-
-    const info: BleDeviceInfo = {
-      id: picked.deviceId,
-      name: picked.name ?? `illumiHome (${picked.deviceId.slice(0, 6)})`,
-      serviceUuid: chosen.serviceUuid,
-      writeCharUuid: chosen.charUuid,
-      discoveredChars: refs,
-      protocol: detectedProtocol,
-      connected: true,
-    };
-
-    bleConnections[slot] = info;
-    emitConnections();
-
-    pushBleLog({
-      target: info.name,
-      charShort: shortUuid(chosen.charUuid),
-      hexFrame: `GATT ${chosen.label}`,
-      latencyMs: Math.max(1, Math.round(performance.now() - start)),
-      ok: true,
-      transport: 'ble',
-      note: `${refs.length} char(s) · ${detectedProtocol}`,
-    });
-
-    return info;
+    return connectNativeBleById(
+      slot,
+      picked.deviceId,
+      picked.name ?? `illumiHome (${picked.deviceId.slice(0, 6)})`,
+      preferredProtocol,
+    );
   }
 
-  // Desktop Web Bluetooth (Opera / Chrome / Edge)
   const bt = (navigator as unknown as NavigatorWithBluetooth).bluetooth;
   if (!bt) {
     throw new Error('navigator.bluetooth indisponível.');

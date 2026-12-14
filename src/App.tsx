@@ -67,9 +67,10 @@ export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [selectedRoom, setSelectedRoom] = useState<HouseRoom>('Todos');
   const [transportMode, setTransportMode] = useState<TransportMode>(readInitialTransportMode);
-  const [bleConfig, setBleConfig] = useState<IllumiBleConfig>(() =>
-    readLocalJson<IllumiBleConfig>('illumiBleConfig', DEFAULT_ILLUMI_BLE_CONFIG),
-  );
+  const [bleConfig, setBleConfig] = useState<IllumiBleConfig>(() => ({
+    ...DEFAULT_ILLUMI_BLE_CONFIG,
+    ...readLocalJson<Partial<IllumiBleConfig>>('illumiBleConfig', {}),
+  }));
   const [bleConnections, setBleConnections] = useState<Record<BleZoneSlot, BleDeviceInfo | null>>(
     () => getBleConnections(),
   );
@@ -97,8 +98,8 @@ export function App() {
 
   useEffect(() => {
     void (async () => {
-      const savedBle = await hydrateFromPreferences<IllumiBleConfig>('illumiBleConfig');
-      if (savedBle) setBleConfig(savedBle);
+      const savedBle = await hydrateFromPreferences<Partial<IllumiBleConfig>>('illumiBleConfig');
+      if (savedBle) setBleConfig({ ...DEFAULT_ILLUMI_BLE_CONFIG, ...savedBle });
       const savedTuya = await hydrateFromPreferences<TuyaConfig>('tuyaConfig');
       if (savedTuya) setTuyaConfig(savedTuya);
       const savedPpa = await hydrateFromPreferences<PpaConfig>('ppaConfig');
@@ -435,6 +436,8 @@ export function App() {
               bleConfig={bleConfig}
               onUpdateBleConfig={updateBleConfig}
               bleConnections={bleConnections}
+              poolOn={poolState.on}
+              onQuickPoolColor={handleQuickPoolColor}
               tuyaConfig={tuyaConfig}
               onUpdateTuyaConfig={updateTuyaConfig}
               ppaConfig={ppaConfig}

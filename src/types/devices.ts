@@ -14,6 +14,17 @@ export interface BleCharacteristicRef {
   label: string;
 }
 
+export interface BleScannedDevice {
+  deviceId: string;
+  name: string;
+  hasName: boolean;
+  rssi: number | null;
+  uuids: string[];
+  isLikelyLed: boolean;
+  alreadyConnected: boolean;
+  isAppleBeacon: boolean;
+}
+
 export interface BleDeviceInfo {
   id: string;
   name: string;
@@ -28,7 +39,9 @@ export interface IllumiBleConfig {
   syncZones: boolean;
   protocol: BleProtocolId;
   lastPoolDeviceName: string;
+  lastPoolDeviceId: string;
   lastWaterfallDeviceName: string;
+  lastWaterfallDeviceId: string;
 }
 
 export interface BleLogEntry {

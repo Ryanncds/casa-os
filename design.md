@@ -56,9 +56,11 @@
 
 ## 3. illumiHome Bluetooth LE (BLE) Engine (`src/services/illumiBle.ts`)
 
-### Dual-Runtime Transport
+### Dual-Runtime Transport & Smart iOS Scanner
 - **Desktop Web (Opera / Chrome / Edge on Windows)**: Uses `navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices })`, discovers all writable GATT characteristics, and sends frames via `writeValueWithoutResponse` (falling back to `writeValueWithResponse`).
-- **Native iOS (`.ipa` via `@capacitor-community/bluetooth-le@7.3.2`)**: Uses `BleClient` with CoreBluetooth permissions (`NSBluetoothAlwaysUsageDescription`, `NSBluetoothPeripheralUsageDescription`).
+- **Native iOS (`.ipa` via `@capacitor-community/bluetooth-le@7.3.2`)**:
+  - Uses an inline Smart BLE Scanner (`BleClient.getConnectedDevices` + `BleClient.requestLEScan`) instead of the raw system picker, surfacing `localName`, `rssi` (dBm), advertised service UUIDs, and peripherals already connected to iOS while filtering out unnamed Apple (`0x004C`) beacons by default.
+  - Remembers `lastPoolDeviceId` / `lastWaterfallDeviceId` for 1-tap reconnect, plus CoreBluetooth permissions (`NSBluetoothAlwaysUsageDescription`, `NSBluetoothPeripheralUsageDescription`).
 
 ### Known GATT Services & Writable Characteristics
 - Services requested: `0xFFF0`, `0xAE30`, `0xFFE5`, `0xFFE0`, `0xFFD5`, `0xFFFF`, `6e400001-b5a3-f393-e0a9-e50e24dcca9e` (Nordic UART).
