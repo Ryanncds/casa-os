@@ -1,0 +1,835 @@
+import { Capacitor } from '@capacitor/core';
+import { BleClient, type BleService } from '@capacitor-community/bluetooth-le';
+import type {
+  BleCharacteristicRef,
+  BleDeviceInfo,
+  BleLogEntry,
+  BleProtocolId,
+  BleZoneSlot,
+  IllumiBleConfig,
+  TransportMode,
+} from '../types/devices';
+import { clampByte, computeMagicHomeChecksum, formatHexBytes } from './magicHome';
+
+export const BLE_THROTTLE_MS = 85;
+const MAX_LOG_ENTRIES = 12;
+
+export const DEFAULT_ILLUMI_BLE_CONFIG: IllumiBleConfig = {
+  syncZones: true,
+  protocol: 'elk-bledom',
+  lastPoolDeviceName: '',
+  lastWaterfallDeviceName: '',
+};
+
+export interface BleProtocolMeta {
+  id: BleProtocolId;
+  label: string;
+  shortHint: string;
+}
+
+export const BLE_PROTOCOLS: readonly BleProtocolMeta[] = [
+  { id: 'elk-bledom', label: 'ELK-BLEDOM', shortHint: '7E 07 05 (illumiHome padrão)' },
+  { id: 'hilighting-7e', label: 'HiLighting', shortHint: '7E 00 05 (Jianjiaweidu)' },
+  { id: 'triones', label: 'Triones', shortHint: '56 RR GG BB (FFE5/FFD5)' },
+  { id: 'zengge-ble', label: 'Zengge', shortHint: '31 RR GG BB (FFF0/FFFF)' },
+];
+
+export const KNOWN_LED_SERVICE_UUIDS: readonly string[] = [
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000ffd5-0000-1000-8000-00805f9b34fb',
+  '0000ffff-0000-1000-8000-00805f9b34fb',
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+];
+
+const PREFERRED_WRITE_CHAR_SHORTS: readonly string[] = [
+  'fff3',
+  'ae01',
+  'ffe9',
+  'ffd9',
+  'ff01',
+  'ffe1',
+  '6e400002',
+];
+
+// Strict Web Bluetooth DOM interfaces (zero `any`)
+interface WebBluetoothCharacteristicProperties {
+  write: boolean;
+  writeWithoutResponse: boolean;
+}
+
+interface WebBluetoothRemoteGATTCharacteristic {
+  uuid: string;
+  properties: WebBluetoothCharacteristicProperties;
+  writeValueWithResponse(value: BufferSource): Promise<void>;
+  writeValueWithoutResponse?(value: BufferSource): Promise<void>;
+}
+
+interface WebBluetoothRemoteGATTService {
+  uuid: string;
+  getCharacteristics(): Promise<WebBluetoothRemoteGATTCharacteristic[]>;
+}
+
+interface WebBluetoothRemoteGATTServer {
+  connected: boolean;
+  connect(): Promise<WebBluetoothRemoteGATTServer>;
+  disconnect(): void;
+  getPrimaryServices(): Promise<WebBluetoothRemoteGATTService[]>;
+}
+
+interface WebBluetoothDevice {
+  id: string;
+  name?: string;
+  gatt?: WebBluetoothRemoteGATTServer;
+  addEventListener(type: 'gattserverdisconnected', listener: () => void): void;
+  removeEventListener(type: 'gattserverdisconnected', listener: () => void): void;
+}
+
+interface WebBluetoothApi {
+  requestDevice(options: {
+    acceptAllDevices?: boolean;
+    optionalServices?: readonly string[];
+  }): Promise<WebBluetoothDevice>;
+}
+
+interface NavigatorWithBluetooth {
+  bluetooth?: WebBluetoothApi;
+}
+
+interface NativeBleConnection {
+  kind: 'native';
+  deviceId: string;
+  supportsNoResponse: boolean;
+}
+
+interface WebBleConnection {
+  kind: 'web';
+  device: WebBluetoothDevice;
+  characteristics: Map<string, WebBluetoothRemoteGATTCharacteristic>;
+  onDisconnect: () => void;
+}
+
+type ActiveBleBackend = NativeBleConnection | WebBleConnection;
+
+interface SlotWriteQueue {
+  inFlight: boolean;
+  latestBytes: number[] | null;
+  latestNote: string | undefined;
+}
+
+const activeBackends: Record<BleZoneSlot, ActiveBleBackend | null> = {
+  pool: null,
+  waterfall: null,
+};
+
+const bleConnections: Record<BleZoneSlot, BleDeviceInfo | null> = {
+  pool: null,
+  waterfall: null,
+};
+
+const slotQueues: Record<BleZoneSlot, SlotWriteQueue> = {
+  pool: { inFlight: false, latestBytes: null, latestNote: undefined },
+  waterfall: { inFlight: false, latestBytes: null, latestNote: undefined },
+};
+
+const logEntries: BleLogEntry[] = [];
+const logListeners = new Set<(entries: readonly BleLogEntry[]) => void>();
+const connectionListeners = new Set<
+  (state: Record<BleZoneSlot, BleDeviceInfo | null>) => void
+>();
+
+let nativeInitialized = false;
+
+function shortUuid(uuid: string): string {
+  const clean = uuid.toLowerCase();
+  if (clean.startsWith('0000') && clean.endsWith('-0000-1000-8000-00805f9b34fb')) {
+    return clean.slice(4, 8).toUpperCase();
+  }
+  return clean.slice(0, 8).toUpperCase();
+}
+
+function formatClockNow(): string {
+  return new Date().toLocaleTimeString('pt-BR', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function emitLogs(): void {
+  const snapshot = [...logEntries];
+  logListeners.forEach((listener) => listener(snapshot));
+}
+
+function emitConnections(): void {
+  const snapshot: Record<BleZoneSlot, BleDeviceInfo | null> = {
+    pool: bleConnections.pool ? { ...bleConnections.pool } : null,
+    waterfall: bleConnections.waterfall ? { ...bleConnections.waterfall } : null,
+  };
+  connectionListeners.forEach((listener) => listener(snapshot));
+}
+
+export function pushBleLog(entry: Omit<BleLogEntry, 'id' | 'timestamp'>): void {
+  logEntries.unshift({
+    ...entry,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: formatClockNow(),
+  });
+  if (logEntries.length > MAX_LOG_ENTRIES) {
+    logEntries.length = MAX_LOG_ENTRIES;
+  }
+  emitLogs();
+}
+
+export function clearBleLogs(): void {
+  logEntries.length = 0;
+  emitLogs();
+}
+
+export function subscribeBleLogs(
+  listener: (entries: readonly BleLogEntry[]) => void,
+): () => void {
+  logListeners.add(listener);
+  listener([...logEntries]);
+  return () => {
+    logListeners.delete(listener);
+  };
+}
+
+export function getBleConnections(): Record<BleZoneSlot, BleDeviceInfo | null> {
+  return {
+    pool: bleConnections.pool ? { ...bleConnections.pool } : null,
+    waterfall: bleConnections.waterfall ? { ...bleConnections.waterfall } : null,
+  };
+}
+
+export function subscribeBleConnections(
+  listener: (state: Record<BleZoneSlot, BleDeviceInfo | null>) => void,
+): () => void {
+  connectionListeners.add(listener);
+  listener(getBleConnections());
+  return () => {
+    connectionListeners.delete(listener);
+  };
+}
+
+export function isBleSupported(): boolean {
+  if (Capacitor.isNativePlatform()) return true;
+  if (typeof navigator === 'undefined') return false;
+  return Boolean((navigator as unknown as NavigatorWithBluetooth).bluetooth);
+}
+
+export function buildBlePowerFrame(protocol: BleProtocolId, on: boolean): number[] {
+  switch (protocol) {
+    case 'elk-bledom':
+      return on
+        ? [0x7e, 0x04, 0x04, 0xf0, 0x00, 0x01, 0xff, 0x00, 0xef]
+        : [0x7e, 0x04, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0xef];
+    case 'hilighting-7e':
+      return on
+        ? [0x7e, 0x00, 0x04, 0xf0, 0x00, 0x01, 0xff, 0x00, 0xef]
+        : [0x7e, 0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0xef];
+    case 'triones':
+      return on ? [0xcc, 0x23, 0x33] : [0xcc, 0x24, 0x33];
+    case 'zengge-ble':
+      return on ? [0x71, 0x23, 0x0f, 0xa3] : [0x71, 0x24, 0x0f, 0xa4];
+  }
+}
+
+export function buildBleRgbFrame(
+  protocol: BleProtocolId,
+  r: number,
+  g: number,
+  b: number,
+): number[] {
+  const red = clampByte(r);
+  const green = clampByte(g);
+  const blue = clampByte(b);
+
+  switch (protocol) {
+    case 'elk-bledom':
+      return [0x7e, 0x07, 0x05, 0x03, red, green, blue, 0x10, 0xef];
+    case 'hilighting-7e':
+      return [0x7e, 0x00, 0x05, 0x03, red, green, blue, 0x00, 0xef];
+    case 'triones':
+      return [0x56, red, green, blue, 0x00, 0xf0, 0xaa];
+    case 'zengge-ble': {
+      const payload = [0x31, red, green, blue, 0x00, 0x00, 0x0f];
+      return [...payload, computeMagicHomeChecksum(payload)];
+    }
+  }
+}
+
+function pickBestCharacteristic(
+  refs: readonly BleCharacteristicRef[],
+  fallbackProtocol: BleProtocolId,
+): { chosen: BleCharacteristicRef | null; detectedProtocol: BleProtocolId } {
+  if (refs.length === 0) {
+    return { chosen: null, detectedProtocol: fallbackProtocol };
+  }
+
+  let chosen = refs[0] ?? null;
+  let bestScore = -1;
+
+  for (const ref of refs) {
+    const cShort = shortUuid(ref.charUuid).toLowerCase();
+    const prefIndex = PREFERRED_WRITE_CHAR_SHORTS.findIndex((p) => cShort.startsWith(p));
+    const score = prefIndex === -1 ? 0 : 100 - prefIndex;
+    if (score > bestScore) {
+      bestScore = score;
+      chosen = ref;
+    }
+  }
+
+  if (!chosen) {
+    return { chosen: null, detectedProtocol: fallbackProtocol };
+  }
+
+  const sShort = shortUuid(chosen.serviceUuid).toLowerCase();
+  const cShort = shortUuid(chosen.charUuid).toLowerCase();
+
+  let detectedProtocol: BleProtocolId = fallbackProtocol;
+  if (sShort === 'ae30' || cShort === 'ae01') {
+    detectedProtocol = 'hilighting-7e';
+  } else if (sShort === 'ffd5' || sShort === 'ffe5' || cShort === 'ffd9' || cShort === 'ffe9') {
+    detectedProtocol = 'triones';
+  } else if (sShort === 'ffff' || cShort === 'ff01') {
+    detectedProtocol = 'zengge-ble';
+  } else if (sShort === 'fff0' || cShort === 'fff3') {
+    detectedProtocol = 'elk-bledom';
+  }
+
+  return { chosen, detectedProtocol };
+}
+
+function charKey(serviceUuid: string, charUuid: string): string {
+  return `${serviceUuid.toLowerCase()}::${charUuid.toLowerCase()}`;
+}
+
+export async function disconnectBleSlot(slot: BleZoneSlot): Promise<void> {
+  const backend = activeBackends[slot];
+  const existingInfo = bleConnections[slot];
+  activeBackends[slot] = null;
+  bleConnections[slot] = null;
+  slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+  emitConnections();
+
+  if (!backend) return;
+
+  try {
+    if (backend.kind === 'native') {
+      await BleClient.disconnect(backend.deviceId);
+    } else {
+      backend.device.removeEventListener('gattserverdisconnected', backend.onDisconnect);
+      if (backend.device.gatt?.connected) {
+        backend.device.gatt.disconnect();
+      }
+    }
+  } catch {
+    // Ignore disconnect cleanup failure
+  }
+
+  if (existingInfo) {
+    pushBleLog({
+      target: existingInfo.name,
+      charShort: shortUuid(existingInfo.writeCharUuid),
+      hexFrame: 'DISCONNECT',
+      latencyMs: 0,
+      ok: true,
+      transport: 'ble',
+      note: slot === 'pool' ? 'Piscina desconectada' : 'Cascata desconectada',
+    });
+  }
+}
+
+export async function connectBleSlot(
+  slot: BleZoneSlot,
+  preferredProtocol: BleProtocolId,
+): Promise<BleDeviceInfo> {
+  if (!isBleSupported()) {
+    throw new Error('Bluetooth Web indisponível neste navegador. Use Opera/Chrome ou o CasaOS.ipa no iPhone.');
+  }
+
+  await disconnectBleSlot(slot);
+  const start = performance.now();
+
+  if (Capacitor.isNativePlatform()) {
+    if (!nativeInitialized) {
+      await BleClient.initialize();
+      nativeInitialized = true;
+    }
+
+    const picked = await BleClient.requestDevice({
+      optionalServices: [...KNOWN_LED_SERVICE_UUIDS],
+      displayMode: 'list',
+    });
+
+    await BleClient.connect(picked.deviceId, () => {
+      activeBackends[slot] = null;
+      bleConnections[slot] = null;
+      emitConnections();
+    });
+
+    const services: BleService[] = await BleClient.getServices(picked.deviceId);
+    const refs: BleCharacteristicRef[] = [];
+    const noRespMap = new Map<string, boolean>();
+
+    for (const svc of services) {
+      for (const ch of svc.characteristics) {
+        if (ch.properties.writeWithoutResponse || ch.properties.write) {
+          const sShort = shortUuid(svc.uuid);
+          const cShort = shortUuid(ch.uuid);
+          refs.push({
+            serviceUuid: svc.uuid,
+            charUuid: ch.uuid,
+            label: `${sShort} → ${cShort}`,
+          });
+          noRespMap.set(charKey(svc.uuid, ch.uuid), ch.properties.writeWithoutResponse);
+        }
+      }
+    }
+
+    const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
+    if (!chosen) {
+      await BleClient.disconnect(picked.deviceId).catch(() => undefined);
+      throw new Error('Nenhuma característica GATT de escrita encontrada neste dispositivo BLE.');
+    }
+
+    activeBackends[slot] = {
+      kind: 'native',
+      deviceId: picked.deviceId,
+      supportsNoResponse: noRespMap.get(charKey(chosen.serviceUuid, chosen.charUuid)) ?? true,
+    };
+
+    const info: BleDeviceInfo = {
+      id: picked.deviceId,
+      name: picked.name ?? `illumiHome (${picked.deviceId.slice(0, 6)})`,
+      serviceUuid: chosen.serviceUuid,
+      writeCharUuid: chosen.charUuid,
+      discoveredChars: refs,
+      protocol: detectedProtocol,
+      connected: true,
+    };
+
+    bleConnections[slot] = info;
+    emitConnections();
+
+    pushBleLog({
+      target: info.name,
+      charShort: shortUuid(chosen.charUuid),
+      hexFrame: `GATT ${chosen.label}`,
+      latencyMs: Math.max(1, Math.round(performance.now() - start)),
+      ok: true,
+      transport: 'ble',
+      note: `${refs.length} char(s) · ${detectedProtocol}`,
+    });
+
+    return info;
+  }
+
+  // Desktop Web Bluetooth (Opera / Chrome / Edge)
+  const bt = (navigator as unknown as NavigatorWithBluetooth).bluetooth;
+  if (!bt) {
+    throw new Error('navigator.bluetooth indisponível.');
+  }
+
+  const device = await bt.requestDevice({
+    acceptAllDevices: true,
+    optionalServices: KNOWN_LED_SERVICE_UUIDS,
+  });
+
+  if (!device.gatt) {
+    throw new Error('Dispositivo BLE selecionado não expõe servidor GATT.');
+  }
+
+  const server = await device.gatt.connect();
+  const primaryServices = await server.getPrimaryServices();
+  const refs: BleCharacteristicRef[] = [];
+  const charMap = new Map<string, WebBluetoothRemoteGATTCharacteristic>();
+
+  for (const svc of primaryServices) {
+    const chars = await svc.getCharacteristics();
+    for (const ch of chars) {
+      if (ch.properties.writeWithoutResponse || ch.properties.write) {
+        const sShort = shortUuid(svc.uuid);
+        const cShort = shortUuid(ch.uuid);
+        refs.push({
+          serviceUuid: svc.uuid,
+          charUuid: ch.uuid,
+          label: `${sShort} → ${cShort}`,
+        });
+        charMap.set(charKey(svc.uuid, ch.uuid), ch);
+      }
+    }
+  }
+
+  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
+  if (!chosen) {
+    server.disconnect();
+    throw new Error(
+      'Nenhuma característica de escrita encontrada. Verifique se este é o controlador LED illumiHome.',
+    );
+  }
+
+  const onDisconnect = () => {
+    activeBackends[slot] = null;
+    bleConnections[slot] = null;
+    slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+    emitConnections();
+    pushBleLog({
+      target: device.name ?? 'illumiHome BLE',
+      charShort: shortUuid(chosen.charUuid),
+      hexFrame: 'LINK LOST',
+      latencyMs: 0,
+      ok: false,
+      transport: 'ble',
+      note: 'Conexão BLE encerrada',
+    });
+  };
+
+  device.addEventListener('gattserverdisconnected', onDisconnect);
+
+  activeBackends[slot] = {
+    kind: 'web',
+    device,
+    characteristics: charMap,
+    onDisconnect,
+  };
+
+  const info: BleDeviceInfo = {
+    id: device.id,
+    name: device.name ?? 'illumiHome BLE',
+    serviceUuid: chosen.serviceUuid,
+    writeCharUuid: chosen.charUuid,
+    discoveredChars: refs,
+    protocol: detectedProtocol,
+    connected: true,
+  };
+
+  bleConnections[slot] = info;
+  emitConnections();
+
+  pushBleLog({
+    target: info.name,
+    charShort: shortUuid(chosen.charUuid),
+    hexFrame: `GATT ${chosen.label}`,
+    latencyMs: Math.max(1, Math.round(performance.now() - start)),
+    ok: true,
+    transport: 'ble',
+    note: `${refs.length} char(s) · ${detectedProtocol}`,
+  });
+
+  return info;
+}
+
+export function selectBleCharacteristic(
+  slot: BleZoneSlot,
+  serviceUuid: string,
+  charUuid: string,
+): void {
+  const current = bleConnections[slot];
+  if (!current) return;
+  bleConnections[slot] = {
+    ...current,
+    serviceUuid,
+    writeCharUuid: charUuid,
+  };
+  emitConnections();
+  pushBleLog({
+    target: current.name,
+    charShort: shortUuid(charUuid),
+    hexFrame: `CHAR ${shortUuid(serviceUuid)} → ${shortUuid(charUuid)}`,
+    latencyMs: 1,
+    ok: true,
+    transport: 'ble',
+    note: 'Característica alterada',
+  });
+}
+
+async function writeRawBleBytes(
+  slot: BleZoneSlot,
+  bytes: readonly number[],
+  note?: string,
+): Promise<boolean> {
+  const backend = activeBackends[slot];
+  const info = bleConnections[slot];
+  const hexFrame = formatHexBytes(bytes);
+
+  if (!backend || !info) {
+    return false;
+  }
+
+  const start = performance.now();
+  const payload = new Uint8Array(bytes);
+  const cShort = shortUuid(info.writeCharUuid);
+
+  try {
+    if (backend.kind === 'native') {
+      const view = new DataView(payload.buffer);
+      if (backend.supportsNoResponse) {
+        await BleClient.writeWithoutResponse(
+          backend.deviceId,
+          info.serviceUuid,
+          info.writeCharUuid,
+          view,
+        );
+      } else {
+        await BleClient.write(backend.deviceId, info.serviceUuid, info.writeCharUuid, view);
+      }
+    } else {
+      const ch = backend.characteristics.get(charKey(info.serviceUuid, info.writeCharUuid));
+      if (!ch) {
+        throw new Error('Característica GATT não encontrada.');
+      }
+      if (ch.properties.writeWithoutResponse && ch.writeValueWithoutResponse) {
+        await ch.writeValueWithoutResponse(payload);
+      } else {
+        await ch.writeValueWithResponse(payload);
+      }
+    }
+
+    pushBleLog({
+      target: info.name,
+      charShort: cShort,
+      hexFrame,
+      latencyMs: Math.max(1, Math.round(performance.now() - start)),
+      ok: true,
+      transport: 'ble',
+      note,
+    });
+    return true;
+  } catch (err) {
+    pushBleLog({
+      target: info.name,
+      charShort: cShort,
+      hexFrame,
+      latencyMs: Math.max(1, Math.round(performance.now() - start)),
+      ok: false,
+      transport: 'ble',
+      note: err instanceof Error ? err.message : 'Erro de escrita GATT',
+    });
+    return false;
+  }
+}
+
+async function enqueueSerializedWrite(
+  slot: BleZoneSlot,
+  bytes: number[],
+  note?: string,
+): Promise<void> {
+  const queue = slotQueues[slot];
+  if (queue.inFlight) {
+    queue.latestBytes = bytes;
+    queue.latestNote = note;
+    return;
+  }
+
+  queue.inFlight = true;
+  let nextBytes: number[] | null = bytes;
+  let nextNote: string | undefined = note;
+
+  try {
+    while (nextBytes) {
+      await writeRawBleBytes(slot, nextBytes, nextNote);
+      nextBytes = queue.latestBytes;
+      nextNote = queue.latestNote;
+      queue.latestBytes = null;
+      queue.latestNote = undefined;
+    }
+  } finally {
+    queue.inFlight = false;
+  }
+}
+
+export async function sendBlePower(params: {
+  slots: readonly BleZoneSlot[];
+  on: boolean;
+  protocol: BleProtocolId;
+  mode: TransportMode;
+}): Promise<void> {
+  const bytes = buildBlePowerFrame(params.protocol, params.on);
+  const hexFrame = formatHexBytes(bytes);
+
+  if (params.mode === 'mock') {
+    params.slots.forEach((slot) => {
+      pushBleLog({
+        target: slot === 'pool' ? 'mock-piscina' : 'mock-cascata',
+        charShort: 'MOCK',
+        hexFrame,
+        latencyMs: 9,
+        ok: true,
+        transport: 'mock',
+        note: `${params.protocol} · ${params.on ? 'ON' : 'OFF'}`,
+      });
+    });
+    return;
+  }
+
+  await Promise.all(
+    params.slots.map(async (slot) => {
+      if (!bleConnections[slot]) {
+        pushBleLog({
+          target: slot === 'pool' ? 'Piscina (offline)' : 'Cascata (offline)',
+          charShort: '—',
+          hexFrame,
+          latencyMs: 0,
+          ok: false,
+          transport: 'ble',
+          note: 'Pareie o controlador BLE primeiro',
+        });
+        return;
+      }
+      await enqueueSerializedWrite(slot, bytes, `${params.protocol} · ${params.on ? 'ON' : 'OFF'}`);
+    }),
+  );
+}
+
+export async function sendBleRgb(params: {
+  slots: readonly BleZoneSlot[];
+  r: number;
+  g: number;
+  b: number;
+  on: boolean;
+  sendPowerFirst?: boolean;
+  protocol: BleProtocolId;
+  mode: TransportMode;
+}): Promise<void> {
+  if (!params.on) {
+    await sendBlePower({
+      slots: params.slots,
+      on: false,
+      protocol: params.protocol,
+      mode: params.mode,
+    });
+    return;
+  }
+
+  const rgbBytes = buildBleRgbFrame(params.protocol, params.r, params.g, params.b);
+  const hexFrame = formatHexBytes(rgbBytes);
+
+  if (params.mode === 'mock') {
+    params.slots.forEach((slot) => {
+      pushBleLog({
+        target: slot === 'pool' ? 'mock-piscina' : 'mock-cascata',
+        charShort: 'MOCK',
+        hexFrame,
+        latencyMs: 11,
+        ok: true,
+        transport: 'mock',
+        note: `${params.protocol} · RGB`,
+      });
+    });
+    return;
+  }
+
+  await Promise.all(
+    params.slots.map(async (slot) => {
+      if (!bleConnections[slot]) {
+        pushBleLog({
+          target: slot === 'pool' ? 'Piscina (offline)' : 'Cascata (offline)',
+          charShort: '—',
+          hexFrame,
+          latencyMs: 0,
+          ok: false,
+          transport: 'ble',
+          note: 'Pareie o controlador BLE primeiro',
+        });
+        return;
+      }
+
+      if (params.sendPowerFirst) {
+        const powerBytes = buildBlePowerFrame(params.protocol, true);
+        await enqueueSerializedWrite(slot, powerBytes, `${params.protocol} · ON`);
+      }
+      await enqueueSerializedWrite(slot, rgbBytes, `${params.protocol} · RGB`);
+    }),
+  );
+}
+
+interface QueuedBleSync {
+  slots: BleZoneSlot[];
+  r: number;
+  g: number;
+  b: number;
+  on: boolean;
+  sendPowerFirst?: boolean;
+  protocol: BleProtocolId;
+  mode: TransportMode;
+}
+
+interface ThrottleSlot {
+  lastSentAt: number;
+  lastSignature: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  pending: QueuedBleSync | null;
+}
+
+const throttleSlots = new Map<string, ThrottleSlot>();
+
+function buildSignature(payload: QueuedBleSync): string {
+  const slotsKey = [...payload.slots].sort().join(',');
+  return `${payload.mode}|${payload.protocol}|${slotsKey}|${payload.on ? '1' : '0'}|${payload.r},${payload.g},${payload.b}`;
+}
+
+export function queueThrottledBleSync(slotKey: string, payload: QueuedBleSync): void {
+  const normalized: QueuedBleSync = {
+    ...payload,
+    r: clampByte(payload.r),
+    g: clampByte(payload.g),
+    b: clampByte(payload.b),
+  };
+  const signature = buildSignature(normalized);
+
+  let slot = throttleSlots.get(slotKey);
+  if (!slot) {
+    slot = {
+      lastSentAt: 0,
+      lastSignature: '',
+      timer: null,
+      pending: null,
+    };
+    throttleSlots.set(slotKey, slot);
+  }
+
+  if (signature === slot.lastSignature && slot.pending === null) {
+    return;
+  }
+
+  const now = performance.now();
+  const elapsed = now - slot.lastSentAt;
+
+  const dispatch = (item: QueuedBleSync, itemSig: string) => {
+    const active = throttleSlots.get(slotKey);
+    if (!active) return;
+    active.lastSentAt = performance.now();
+    active.lastSignature = itemSig;
+    active.pending = null;
+    void sendBleRgb(item);
+  };
+
+  if (elapsed >= BLE_THROTTLE_MS && slot.timer === null) {
+    dispatch(normalized, signature);
+    return;
+  }
+
+  slot.pending = normalized;
+  if (slot.timer === null) {
+    const waitMs = Math.max(10, BLE_THROTTLE_MS - elapsed);
+    slot.timer = setTimeout(() => {
+      const active = throttleSlots.get(slotKey);
+      if (!active) return;
+      active.timer = null;
+      const pending = active.pending;
+      if (!pending) return;
+      const pendingSig = buildSignature(pending);
+      if (pendingSig !== active.lastSignature) {
+        dispatch(pending, pendingSig);
+      } else {
+        active.pending = null;
+      }
+    }, waitMs);
+  }
+}

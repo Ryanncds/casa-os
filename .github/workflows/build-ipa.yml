@@ -1,0 +1,108 @@
+name: Build Unsigned iOS IPA (CASA OS)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and build web bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Ensure Capacitor iOS project (CocoaPods) and sync
+        run: |
+          if [ ! -d "ios" ]; then
+            npx cap add ios --packagemanager CocoaPods
+          fi
+          npx cap sync ios
+
+      - name: Patch Info.plist for Bluetooth LE and Local Network
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          plist_path = Path("ios/App/App/Info.plist")
+          with plist_path.open("rb") as f:
+              data = plistlib.load(f)
+
+          data["NSBluetoothAlwaysUsageDescription"] = (
+              "CASA · OS usa Bluetooth Low Energy (BLE) para parear e controlar os refletores illumiHome da piscina e cascata."
+          )
+          data["NSBluetoothPeripheralUsageDescription"] = (
+              "CASA · OS conecta-se diretamente aos controladores BLE illumiHome da piscina e cascata."
+          )
+          data["NSLocalNetworkUsageDescription"] = (
+              "CASA · OS usa a rede local para descoberta e automação residencial na LAN."
+          )
+
+          ats = data.get("NSAppTransportSecurity")
+          if not isinstance(ats, dict):
+              ats = {}
+          ats["NSAllowsLocalNetworking"] = True
+          data["NSAppTransportSecurity"] = ats
+
+          with plist_path.open("wb") as f:
+              plistlib.dump(data, f, sort_keys=False)
+          PY
+
+      - name: Build unsigned Release App.app
+        run: |
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            xcodebuild -workspace ios/App/App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/ios-build" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              build
+          else
+            xcodebuild -project ios/App/App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/ios-build" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              build
+          fi
+
+      - name: Package CasaOS.ipa
+        run: |
+          APP_PATH="$RUNNER_TEMP/ios-build/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "App.app not found at $APP_PATH"
+            exit 1
+          fi
+          rm -rf Payload CasaOS.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/App.app
+          zip -r CasaOS.ipa Payload
+
+      - name: Upload CasaOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CasaOS-ipa
+          path: CasaOS.ipa

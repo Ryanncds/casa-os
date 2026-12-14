@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Patch keys injected into ios/App/App/Info.plist during CI build -->
+<plist version="1.0">
+<dict>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>CASA · OS usa Bluetooth Low Energy (BLE) para parear e controlar os refletores illumiHome da piscina e cascata.</string>
+  <key>NSBluetoothPeripheralUsageDescription</key>
+  <string>CASA · OS conecta-se diretamente aos controladores BLE illumiHome da piscina e cascata.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>CASA · OS usa a rede local para descoberta e automação residencial na LAN.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>
