@@ -15,11 +15,12 @@ import type {
   TransportMode,
   TuyaConfig,
 } from './types/devices';
-import { rgbToHex, scaleRgbByBrightness } from './services/magicHome';
+import { rgbToHex } from './services/magicHome';
 import {
   DEFAULT_ILLUMI_BLE_CONFIG,
   getBleConnections,
   queueThrottledBleSync,
+  sanitizeBleProtocol,
   sendBlePower,
   subscribeBleConnections,
 } from './services/illumiBle';
@@ -67,10 +68,14 @@ export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [selectedRoom, setSelectedRoom] = useState<HouseRoom>('Todos');
   const [transportMode, setTransportMode] = useState<TransportMode>(readInitialTransportMode);
-  const [bleConfig, setBleConfig] = useState<IllumiBleConfig>(() => ({
-    ...DEFAULT_ILLUMI_BLE_CONFIG,
-    ...readLocalJson<Partial<IllumiBleConfig>>('illumiBleConfig', {}),
-  }));
+  const [bleConfig, setBleConfig] = useState<IllumiBleConfig>(() => {
+    const saved = readLocalJson<Partial<IllumiBleConfig>>('illumiBleConfig', {});
+    return {
+      ...DEFAULT_ILLUMI_BLE_CONFIG,
+      ...saved,
+      protocol: sanitizeBleProtocol(saved.protocol),
+    };
+  });
   const [bleConnections, setBleConnections] = useState<Record<BleZoneSlot, BleDeviceInfo | null>>(
     () => getBleConnections(),
   );
@@ -99,7 +104,13 @@ export function App() {
   useEffect(() => {
     void (async () => {
       const savedBle = await hydrateFromPreferences<Partial<IllumiBleConfig>>('illumiBleConfig');
-      if (savedBle) setBleConfig({ ...DEFAULT_ILLUMI_BLE_CONFIG, ...savedBle });
+      if (savedBle) {
+        setBleConfig({
+          ...DEFAULT_ILLUMI_BLE_CONFIG,
+          ...savedBle,
+          protocol: sanitizeBleProtocol(savedBle.protocol),
+        });
+      }
       const savedTuya = await hydrateFromPreferences<TuyaConfig>('tuyaConfig');
       if (savedTuya) setTuyaConfig(savedTuya);
       const savedPpa = await hydrateFromPreferences<PpaConfig>('ppaConfig');
@@ -167,6 +178,7 @@ export function App() {
       target: 'sync' | 'pool' | 'waterfall',
       nextState: PoolZoneState,
       sendPowerFirst: boolean,
+      brightnessOnly: boolean,
     ) => {
       const slots: BleZoneSlot[] =
         target === 'sync'
@@ -175,12 +187,13 @@ export function App() {
             ? ['pool']
             : ['waterfall'];
 
-      const scaled = scaleRgbByBrightness(nextState.color, nextState.brightness);
       queueThrottledBleSync(target, {
         slots,
-        r: scaled.r,
-        g: scaled.g,
-        b: scaled.b,
+        r: nextState.color.r,
+        g: nextState.color.g,
+        b: nextState.color.b,
+        brightness: nextState.brightness,
+        brightnessOnly,
         on: nextState.on,
         sendPowerFirst,
         protocol: bleConfig.protocol,
@@ -194,12 +207,15 @@ export function App() {
     (target: 'sync' | 'pool' | 'waterfall', patch: Partial<PoolZoneState>) => {
       if (patch.on !== undefined) triggerHaptic('light');
 
+      const isBrightnessOnly =
+        patch.brightness !== undefined && patch.color === undefined && patch.on === undefined;
+
       if (target === 'sync') {
         const nextPool = { ...poolState, ...patch };
         const powerToggledOn = !poolState.on && nextPool.on;
         setPoolState(nextPool);
         setWaterfallState(nextPool);
-        dispatchPoolHardware('sync', nextPool, powerToggledOn);
+        dispatchPoolHardware('sync', nextPool, powerToggledOn, isBrightnessOnly && poolState.on);
         return;
       }
 
@@ -207,14 +223,19 @@ export function App() {
         const nextPool = { ...poolState, ...patch };
         const powerToggledOn = !poolState.on && nextPool.on;
         setPoolState(nextPool);
-        dispatchPoolHardware('pool', nextPool, powerToggledOn);
+        dispatchPoolHardware('pool', nextPool, powerToggledOn, isBrightnessOnly && poolState.on);
         return;
       }
 
       const nextWaterfall = { ...waterfallState, ...patch };
       const powerToggledOn = !waterfallState.on && nextWaterfall.on;
       setWaterfallState(nextWaterfall);
-      dispatchPoolHardware('waterfall', nextWaterfall, powerToggledOn);
+      dispatchPoolHardware(
+        'waterfall',
+        nextWaterfall,
+        powerToggledOn,
+        isBrightnessOnly && waterfallState.on,
+      );
     },
     [dispatchPoolHardware, poolState, waterfallState],
   );

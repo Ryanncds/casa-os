@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { Bluetooth, CheckCircle2, Power, RefreshCw, ShieldCheck } from 'lucide-react';
 import type {
   BleDeviceInfo,
+  BleLogEntry,
   BleProtocolId,
   BleScannedDevice,
   BleZoneSlot,
@@ -18,6 +19,7 @@ import {
   connectBleSlot,
   connectNativeBleById,
   disconnectBleSlot,
+  getConnectedBleSlots,
   isBleSupported,
   selectBleCharacteristic,
   sendBlePower,
@@ -25,6 +27,7 @@ import {
   shortUuid,
   startSmartNativeBleScan,
   stopSmartNativeBleScan,
+  subscribeBleLogs,
 } from '../services/illumiBle';
 import { listPpaDevices } from '../services/ppaContatto';
 
@@ -66,6 +69,7 @@ export function ConnectionsView({
   const [scannedDevices, setScannedDevices] = useState<BleScannedDevice[]>([]);
   const [hideNoise, setHideNoise] = useState(true);
   const [bleError, setBleError] = useState<string | null>(null);
+  const [bleLogs, setBleLogs] = useState<readonly BleLogEntry[]>([]);
   const [ppaStatusText, setPpaStatusText] = useState<string | null>(null);
   const [testingPpa, setTestingPpa] = useState(false);
 
@@ -75,7 +79,9 @@ export function ConnectionsView({
   const bleSupported = isBleSupported();
 
   useEffect(() => {
+    const unsubLogs = subscribeBleLogs(setBleLogs);
     return () => {
+      unsubLogs();
       void stopSmartNativeBleScan();
     };
   }, []);
@@ -148,12 +154,17 @@ export function ConnectionsView({
     }
   };
 
+  const resolveTestSlots = (): BleZoneSlot[] => {
+    if (transportMode === 'mock') return ['pool', 'waterfall'];
+    const active = getConnectedBleSlots();
+    return active.length > 0 ? active : ['pool'];
+  };
+
   const handleQuickTestPower = async () => {
     const nextOn = !poolOn;
     onQuickPoolColor({ r: 0, g: 180, b: 255 }, nextOn);
-    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
     await sendBlePower({
-      slots,
+      slots: resolveTestSlots(),
       on: nextOn,
       protocol: bleConfig.protocol,
       mode: transportMode,
@@ -162,12 +173,12 @@ export function ConnectionsView({
 
   const handleQuickTestColor = async (color: RgbColor) => {
     onQuickPoolColor(color, true);
-    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
     await sendBleRgb({
-      slots,
+      slots: resolveTestSlots(),
       r: color.r,
       g: color.g,
       b: color.b,
+      brightness: 100,
       on: true,
       sendPowerFirst: true,
       protocol: bleConfig.protocol,
@@ -550,6 +561,27 @@ export function ConnectionsView({
               <span>Verde</span>
             </button>
           </div>
+
+          {bleLogs.length > 0 && (
+            <div className="mt-2.5 flex flex-col gap-1 font-mono text-[10.5px]">
+              {bleLogs.slice(0, 5).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-base)] px-2.5 py-1.5"
+                >
+                  <span className="truncate text-[var(--ink-primary)]">
+                    {entry.hexFrame}
+                  </span>
+                  <span
+                    className="shrink-0"
+                    style={{ color: entry.ok ? 'var(--accent-ok)' : 'var(--accent-danger)' }}
+                  >
+                    {entry.ok ? `${entry.latencyMs}ms OK` : entry.note ?? 'ERRO'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
 

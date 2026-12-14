@@ -24,6 +24,7 @@ import {
   clearBleLogs,
   connectBleSlot,
   disconnectBleSlot,
+  getConnectedBleSlots,
   isBleSupported,
   selectBleCharacteristic,
   sendBlePower,
@@ -144,11 +145,16 @@ export function IosTestBench({
     }
   };
 
+  const resolveBenchSlots = (): BleZoneSlot[] => {
+    if (transportMode === 'mock') return ['pool', 'waterfall'];
+    const active = getConnectedBleSlots();
+    return active.length > 0 ? active : ['pool'];
+  };
+
   const handleQuickPower = async (nextOn: boolean) => {
     onQuickPoolColor({ r: 0, g: 180, b: 255 }, nextOn);
-    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
     await sendBlePower({
-      slots,
+      slots: resolveBenchSlots(),
       on: nextOn,
       protocol: bleConfig.protocol,
       mode: transportMode,
@@ -157,12 +163,12 @@ export function IosTestBench({
 
   const handleQuickColor = async (color: RgbColor) => {
     onQuickPoolColor(color, true);
-    const slots: BleZoneSlot[] = bleConfig.syncZones ? ['pool', 'waterfall'] : ['pool'];
     await sendBleRgb({
-      slots,
+      slots: resolveBenchSlots(),
       r: color.r,
       g: color.g,
       b: color.b,
+      brightness: 100,
       on: true,
       sendPowerFirst: true,
       protocol: bleConfig.protocol,

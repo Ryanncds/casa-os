@@ -4,7 +4,7 @@ export type AppTab = 'home' | 'pool' | 'connections';
 
 export type TransportMode = 'ble' | 'mock';
 
-export type BleProtocolId = 'elk-bledom' | 'hilighting-7e' | 'triones' | 'zengge-ble';
+export type BleProtocolId = 'dmrrba-5a' | 'hilighting-55' | 'elk-bledom' | 'triones';
 
 export type BleZoneSlot = 'pool' | 'waterfall';
 

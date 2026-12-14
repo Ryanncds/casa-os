@@ -63,16 +63,16 @@
   - Remembers `lastPoolDeviceId` / `lastWaterfallDeviceId` for 1-tap reconnect, plus CoreBluetooth permissions (`NSBluetoothAlwaysUsageDescription`, `NSBluetoothPeripheralUsageDescription`).
 
 ### Known GATT Services & Writable Characteristics
-- Services requested: `0xFFF0`, `0xAE30`, `0xFFE5`, `0xFFE0`, `0xFFD5`, `0xFFFF`, `6e400001-b5a3-f393-e0a9-e50e24dcca9e` (Nordic UART).
-- Write characteristic priority: `FFF3`, `AE01`, `FFE9`, `FFD9`, `FF01`, `FFE1`, `6e400002` (user-selectable in UI if multiple writable characteristics exist).
+- Services requested: `6e400001-b5a3-f393-e0a9-e50e24dcca9e` (Nordic UART / `DMRRBA-007`), `0xFFF0`, `0xAE30`, `0xFFE5`, `0xFFE0`, `0xFFD5`, `0xFFFF`.
+- Write characteristic priority: `6e400002`, `FFF3`, `AE01`, `FFE9`, `FFD9`, `FF01`, `FFE1` (user-selectable in UI if multiple writable characteristics exist).
 
 ### Supported BLE Byte Protocols
-| Protocol ID | Power ON | Power OFF | Set RGB |
+| Protocol ID | Power ON / OFF | Mode / Brightness | Set RGB |
 | --- | --- | --- | --- |
-| `elk-bledom` | `7E 04 04 F0 00 01 FF 00 EF` | `7E 04 04 00 00 00 FF 00 EF` | `7E 07 05 03 RR GG BB 10 EF` |
-| `hilighting-7e` | `7E 00 04 F0 00 01 FF 00 EF` | `7E 00 04 00 00 00 FF 00 EF` | `7E 00 05 03 RR GG BB 00 EF` |
-| `triones` | `CC 23 33` | `CC 24 33` | `56 RR GG BB 00 F0 AA` |
-| `zengge-ble` | `71 23 0F A3` | `71 24 0F A4` | `31 RR GG BB 00 00 0F CS` |
+| `dmrrba-5a` | `5A 01 02 01` / `5A 01 02 00` | Mode: `5A 02 01 02` · Bright: `5A 03 01 <u16 LE 0..4095>` | `5A 07 01 RR GG BB` |
+| `hilighting-55` | `55 01 02 01` / `55 01 02 00` | Bright: `55 03 01 FF <01..0F>` | `55 07 01 RR GG BB` |
+| `elk-bledom` | `7E 04 04 F0 00 01 FF 00 EF` / `7E 04 04 00 00 00 FF 00 EF` | Scaled RGB | `7E 07 05 03 RR GG BB 10 EF` |
+| `triones` | `CC 23 33` / `CC 24 33` | Scaled RGB | `56 RR GG BB 00 F0 AA` |
 
 **Serialized 85ms GATT Queue**: `queueThrottledBleSync` enforces a minimum **`85ms`** interval (`trailing: true`) with payload deduplication and a per-slot in-flight write queue (`inFlight` + `latestBytes`) so continuous slider/wheel drags never trigger `GATT operation already in progress`.
 

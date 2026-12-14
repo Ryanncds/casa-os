@@ -15,14 +15,15 @@ import type {
   IllumiBleConfig,
   TransportMode,
 } from '../types/devices';
-import { clampByte, computeMagicHomeChecksum, formatHexBytes } from './magicHome';
+import { clampByte, formatHexBytes, scaleRgbByBrightness } from './magicHome';
 
 export const BLE_THROTTLE_MS = 85;
+const MULTI_FRAME_PACE_MS = 45;
 const MAX_LOG_ENTRIES = 12;
 
 export const DEFAULT_ILLUMI_BLE_CONFIG: IllumiBleConfig = {
   syncZones: true,
-  protocol: 'elk-bledom',
+  protocol: 'dmrrba-5a',
   lastPoolDeviceName: '',
   lastPoolDeviceId: '',
   lastWaterfallDeviceName: '',
@@ -36,13 +37,14 @@ export interface BleProtocolMeta {
 }
 
 export const BLE_PROTOCOLS: readonly BleProtocolMeta[] = [
-  { id: 'elk-bledom', label: 'ELK-BLEDOM', shortHint: '7E 07 05 (illumiHome padrão)' },
-  { id: 'hilighting-7e', label: 'HiLighting', shortHint: '7E 00 05 (Jianjiaweidu)' },
-  { id: 'triones', label: 'Triones', shortHint: '56 RR GG BB (FFE5/FFD5)' },
-  { id: 'zengge-ble', label: 'Zengge', shortHint: '31 RR GG BB (FFF0/FFFF)' },
+  { id: 'dmrrba-5a', label: 'illumiHome (5A)', shortHint: '5A 07 01 · DMRRBA-007' },
+  { id: 'hilighting-55', label: 'HiLighting (55)', shortHint: '55 07 01 · 6E400002' },
+  { id: 'elk-bledom', label: 'ELK-BLEDOM (7E)', shortHint: '7E 07 05 · FFF0/FFF3' },
+  { id: 'triones', label: 'Triones (56)', shortHint: '56 RR GG BB · FFE5' },
 ];
 
 export const KNOWN_LED_SERVICE_UUIDS: readonly string[] = [
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
   '0000fff0-0000-1000-8000-00805f9b34fb',
   '0000ae30-0000-1000-8000-00805f9b34fb',
   '0000ae00-0000-1000-8000-00805f9b34fb',
@@ -52,10 +54,10 @@ export const KNOWN_LED_SERVICE_UUIDS: readonly string[] = [
   '0000ffff-0000-1000-8000-00805f9b34fb',
   '0000ffb0-0000-1000-8000-00805f9b34fb',
   '0000ff00-0000-1000-8000-00805f9b34fb',
-  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
 ];
 
 const KNOWN_LED_SHORT_SERVICES = new Set([
+  '6e400001',
   'fff0',
   'ae30',
   'ae00',
@@ -65,10 +67,10 @@ const KNOWN_LED_SHORT_SERVICES = new Set([
   'ffff',
   'ffb0',
   'ff00',
-  '6e400001',
 ]);
 
 const LED_NAME_KEYWORDS: readonly string[] = [
+  'dmrrba',
   'illumi',
   'elk',
   'bledom',
@@ -90,6 +92,7 @@ const LED_NAME_KEYWORDS: readonly string[] = [
 ];
 
 const PREFERRED_WRITE_CHAR_SHORTS: readonly string[] = [
+  '6e400002',
   'fff3',
   'ae01',
   'ae02',
@@ -99,10 +102,8 @@ const PREFERRED_WRITE_CHAR_SHORTS: readonly string[] = [
   'ff02',
   'ffe1',
   'ffb2',
-  '6e400002',
 ];
 
-// Strict Web Bluetooth DOM interfaces (zero `any`)
 interface WebBluetoothCharacteristicProperties {
   write: boolean;
   writeWithoutResponse: boolean;
@@ -146,10 +147,15 @@ interface NavigatorWithBluetooth {
   bluetooth?: WebBluetoothApi;
 }
 
+interface CharWriteProps {
+  write: boolean;
+  writeWithoutResponse: boolean;
+}
+
 interface NativeBleConnection {
   kind: 'native';
   deviceId: string;
-  supportsNoResponse: boolean;
+  charProps: Map<string, CharWriteProps>;
 }
 
 interface WebBleConnection {
@@ -161,10 +167,14 @@ interface WebBleConnection {
 
 type ActiveBleBackend = NativeBleConnection | WebBleConnection;
 
+interface QueuedFrameItem {
+  bytes: number[];
+  note: string | undefined;
+}
+
 interface SlotWriteQueue {
   inFlight: boolean;
-  latestBytes: number[] | null;
-  latestNote: string | undefined;
+  pendingFrames: QueuedFrameItem[];
 }
 
 const activeBackends: Record<BleZoneSlot, ActiveBleBackend | null> = {
@@ -177,9 +187,14 @@ const bleConnections: Record<BleZoneSlot, BleDeviceInfo | null> = {
   waterfall: null,
 };
 
+const colorModeReady: Record<BleZoneSlot, boolean> = {
+  pool: false,
+  waterfall: false,
+};
+
 const slotQueues: Record<BleZoneSlot, SlotWriteQueue> = {
-  pool: { inFlight: false, latestBytes: null, latestNote: undefined },
-  waterfall: { inFlight: false, latestBytes: null, latestNote: undefined },
+  pool: { inFlight: false, pendingFrames: [] },
+  waterfall: { inFlight: false, pendingFrames: [] },
 };
 
 const logEntries: BleLogEntry[] = [];
@@ -190,6 +205,18 @@ const connectionListeners = new Set<
 
 let nativeInitialized = false;
 let scanStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function sanitizeBleProtocol(value: unknown): BleProtocolId {
+  if (
+    value === 'dmrrba-5a' ||
+    value === 'hilighting-55' ||
+    value === 'elk-bledom' ||
+    value === 'triones'
+  ) {
+    return value;
+  }
+  return 'dmrrba-5a';
+}
 
 export function shortUuid(uuid: string): string {
   const clean = uuid.toLowerCase();
@@ -255,6 +282,13 @@ export function getBleConnections(): Record<BleZoneSlot, BleDeviceInfo | null> {
   };
 }
 
+export function getConnectedBleSlots(): BleZoneSlot[] {
+  const slots: BleZoneSlot[] = [];
+  if (bleConnections.pool) slots.push('pool');
+  if (bleConnections.waterfall) slots.push('waterfall');
+  return slots;
+}
+
 export function subscribeBleConnections(
   listener: (state: Record<BleZoneSlot, BleDeviceInfo | null>) => void,
 ): () => void {
@@ -273,19 +307,24 @@ export function isBleSupported(): boolean {
 
 export function buildBlePowerFrame(protocol: BleProtocolId, on: boolean): number[] {
   switch (protocol) {
+    case 'dmrrba-5a':
+      return [0x5a, 0x01, 0x02, on ? 0x01 : 0x00];
+    case 'hilighting-55':
+      return [0x55, 0x01, 0x02, on ? 0x01 : 0x00];
     case 'elk-bledom':
       return on
         ? [0x7e, 0x04, 0x04, 0xf0, 0x00, 0x01, 0xff, 0x00, 0xef]
         : [0x7e, 0x04, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0xef];
-    case 'hilighting-7e':
-      return on
-        ? [0x7e, 0x00, 0x04, 0xf0, 0x00, 0x01, 0xff, 0x00, 0xef]
-        : [0x7e, 0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0xef];
     case 'triones':
       return on ? [0xcc, 0x23, 0x33] : [0xcc, 0x24, 0x33];
-    case 'zengge-ble':
-      return on ? [0x71, 0x23, 0x0f, 0xa3] : [0x71, 0x24, 0x0f, 0xa4];
   }
+}
+
+export function buildBleColorModeFrame(protocol: BleProtocolId): number[] | null {
+  if (protocol === 'dmrrba-5a') {
+    return [0x5a, 0x02, 0x01, 0x02];
+  }
+  return null;
 }
 
 export function buildBleRgbFrame(
@@ -299,22 +338,40 @@ export function buildBleRgbFrame(
   const blue = clampByte(b);
 
   switch (protocol) {
+    case 'dmrrba-5a':
+      return [0x5a, 0x07, 0x01, red, green, blue];
+    case 'hilighting-55':
+      return [0x55, 0x07, 0x01, red, green, blue];
     case 'elk-bledom':
       return [0x7e, 0x07, 0x05, 0x03, red, green, blue, 0x10, 0xef];
-    case 'hilighting-7e':
-      return [0x7e, 0x00, 0x05, 0x03, red, green, blue, 0x00, 0xef];
     case 'triones':
       return [0x56, red, green, blue, 0x00, 0xf0, 0xaa];
-    case 'zengge-ble': {
-      const payload = [0x31, red, green, blue, 0x00, 0x00, 0x0f];
-      return [...payload, computeMagicHomeChecksum(payload)];
-    }
   }
+}
+
+export function buildBleBrightnessFrame(
+  protocol: BleProtocolId,
+  brightnessPct: number,
+): number[] | null {
+  const clampedPct = Math.max(1, Math.min(100, brightnessPct));
+
+  if (protocol === 'dmrrba-5a') {
+    const level = Math.round((clampedPct / 100) * 4095);
+    return [0x5a, 0x03, 0x01, level & 0xff, (level >> 8) & 0xff];
+  }
+
+  if (protocol === 'hilighting-55') {
+    const level = Math.max(1, Math.min(15, Math.round((clampedPct / 100) * 15)));
+    return [0x55, 0x03, 0x01, 0xff, level];
+  }
+
+  return null;
 }
 
 function pickBestCharacteristic(
   refs: readonly BleCharacteristicRef[],
   fallbackProtocol: BleProtocolId,
+  deviceName?: string,
 ): { chosen: BleCharacteristicRef | null; detectedProtocol: BleProtocolId } {
   if (refs.length === 0) {
     return { chosen: null, detectedProtocol: fallbackProtocol };
@@ -337,16 +394,15 @@ function pickBestCharacteristic(
     return { chosen: null, detectedProtocol: fallbackProtocol };
   }
 
+  const lowerName = (deviceName ?? '').toLowerCase();
   const sShort = shortUuid(chosen.serviceUuid).toLowerCase();
   const cShort = shortUuid(chosen.charUuid).toLowerCase();
 
   let detectedProtocol: BleProtocolId = fallbackProtocol;
-  if (sShort === 'ae30' || sShort === 'ae00' || cShort === 'ae01' || cShort === 'ae02') {
-    detectedProtocol = 'hilighting-7e';
+  if (lowerName.includes('dmrrba') || sShort === '6e400001' || cShort === '6e400002') {
+    detectedProtocol = 'dmrrba-5a';
   } else if (sShort === 'ffd5' || sShort === 'ffe5' || cShort === 'ffd9' || cShort === 'ffe9') {
     detectedProtocol = 'triones';
-  } else if (sShort === 'ffff' || cShort === 'ff01' || cShort === 'ff02') {
-    detectedProtocol = 'zengge-ble';
   } else if (sShort === 'fff0' || cShort === 'fff3') {
     detectedProtocol = 'elk-bledom';
   }
@@ -420,7 +476,6 @@ export async function startSmartNativeBleScan(
 
   const discoveredMap = new Map<string, BleScannedDevice>();
 
-  // 1. Query peripherals already connected in iOS (e.g., held by illumiHome or Settings)
   try {
     const connected: BleDevice[] = await BleClient.getConnectedDevices([...KNOWN_LED_SERVICE_UUIDS]);
     for (const dev of connected) {
@@ -441,10 +496,9 @@ export async function startSmartNativeBleScan(
       onUpdate(sortScannedDevices(Array.from(discoveredMap.values())));
     }
   } catch {
-    // Continue to active scan even if getConnectedDevices fails
+    // Continue to active scan
   }
 
-  // 2. Active LE scan capturing localName, RSSI, advertised UUIDs, and manufacturer data
   await BleClient.requestLEScan({ allowDuplicates: true }, (result: ScanResult) => {
     const dev = result.device;
     const existing = discoveredMap.get(dev.deviceId);
@@ -455,7 +509,8 @@ export async function startSmartNativeBleScan(
     );
     const rssi =
       typeof result.rssi === 'number' && result.rssi < 0 ? result.rssi : (existing?.rssi ?? null);
-    const apple = (existing?.isAppleBeacon ?? false) || isAppleManufacturerData(result.manufacturerData);
+    const apple =
+      (existing?.isAppleBeacon ?? false) || isAppleManufacturerData(result.manufacturerData);
     const likelyLed =
       (existing?.alreadyConnected ?? false) || isLikelyLedDevice(rawName, nextUuids);
 
@@ -484,7 +539,8 @@ export async function disconnectBleSlot(slot: BleZoneSlot): Promise<void> {
   const existingInfo = bleConnections[slot];
   activeBackends[slot] = null;
   bleConnections[slot] = null;
-  slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+  colorModeReady[slot] = false;
+  slotQueues[slot] = { inFlight: false, pendingFrames: [] };
   emitConnections();
 
   if (!backend) return;
@@ -534,7 +590,8 @@ export async function connectNativeBleById(
   await BleClient.connect(deviceId, () => {
     activeBackends[slot] = null;
     bleConnections[slot] = null;
-    slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+    colorModeReady[slot] = false;
+    slotQueues[slot] = { inFlight: false, pendingFrames: [] };
     emitConnections();
     pushBleLog({
       target: deviceName || 'illumiHome BLE',
@@ -549,7 +606,7 @@ export async function connectNativeBleById(
 
   const services: BleService[] = await BleClient.getServices(deviceId);
   const refs: BleCharacteristicRef[] = [];
-  const noRespMap = new Map<string, boolean>();
+  const charProps = new Map<string, CharWriteProps>();
 
   for (const svc of services) {
     for (const ch of svc.characteristics) {
@@ -561,12 +618,15 @@ export async function connectNativeBleById(
           charUuid: ch.uuid,
           label: `${sShort} → ${cShort}`,
         });
-        noRespMap.set(charKey(svc.uuid, ch.uuid), ch.properties.writeWithoutResponse);
+        charProps.set(charKey(svc.uuid, ch.uuid), {
+          write: ch.properties.write,
+          writeWithoutResponse: ch.properties.writeWithoutResponse,
+        });
       }
     }
   }
 
-  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
+  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol, deviceName);
   if (!chosen) {
     await BleClient.disconnect(deviceId).catch(() => undefined);
     throw new Error(
@@ -577,8 +637,9 @@ export async function connectNativeBleById(
   activeBackends[slot] = {
     kind: 'native',
     deviceId,
-    supportsNoResponse: noRespMap.get(charKey(chosen.serviceUuid, chosen.charUuid)) ?? true,
+    charProps,
   };
+  colorModeReady[slot] = false;
 
   const cleanName =
     deviceName && deviceName !== 'Dispositivo sem nome'
@@ -673,7 +734,7 @@ export async function connectBleSlot(
     }
   }
 
-  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol);
+  const { chosen, detectedProtocol } = pickBestCharacteristic(refs, preferredProtocol, device.name);
   if (!chosen) {
     server.disconnect();
     throw new Error(
@@ -684,7 +745,8 @@ export async function connectBleSlot(
   const onDisconnect = () => {
     activeBackends[slot] = null;
     bleConnections[slot] = null;
-    slotQueues[slot] = { inFlight: false, latestBytes: null, latestNote: undefined };
+    colorModeReady[slot] = false;
+    slotQueues[slot] = { inFlight: false, pendingFrames: [] };
     emitConnections();
     pushBleLog({
       target: device.name ?? 'illumiHome BLE',
@@ -705,6 +767,7 @@ export async function connectBleSlot(
     characteristics: charMap,
     onDisconnect,
   };
+  colorModeReady[slot] = false;
 
   const info: BleDeviceInfo = {
     id: device.id,
@@ -776,22 +839,36 @@ async function writeRawBleBytes(
   try {
     if (backend.kind === 'native') {
       const view = new DataView(payload.buffer);
-      if (backend.supportsNoResponse) {
+      const props = backend.charProps.get(charKey(info.serviceUuid, info.writeCharUuid));
+      const preferWithResponse = props ? props.write : true;
+
+      if (preferWithResponse) {
+        try {
+          await BleClient.write(backend.deviceId, info.serviceUuid, info.writeCharUuid, view);
+        } catch {
+          await BleClient.writeWithoutResponse(
+            backend.deviceId,
+            info.serviceUuid,
+            info.writeCharUuid,
+            view,
+          );
+        }
+      } else {
         await BleClient.writeWithoutResponse(
           backend.deviceId,
           info.serviceUuid,
           info.writeCharUuid,
           view,
         );
-      } else {
-        await BleClient.write(backend.deviceId, info.serviceUuid, info.writeCharUuid, view);
       }
     } else {
       const ch = backend.characteristics.get(charKey(info.serviceUuid, info.writeCharUuid));
       if (!ch) {
         throw new Error('Característica GATT não encontrada.');
       }
-      if (ch.properties.writeWithoutResponse && ch.writeValueWithoutResponse) {
+      if (ch.properties.write) {
+        await ch.writeValueWithResponse(payload);
+      } else if (ch.properties.writeWithoutResponse && ch.writeValueWithoutResponse) {
         await ch.writeValueWithoutResponse(payload);
       } else {
         await ch.writeValueWithResponse(payload);
@@ -822,29 +899,26 @@ async function writeRawBleBytes(
   }
 }
 
-async function enqueueSerializedWrite(
+async function enqueueSerializedFrames(
   slot: BleZoneSlot,
-  bytes: number[],
-  note?: string,
+  frames: readonly QueuedFrameItem[],
 ): Promise<void> {
+  if (frames.length === 0) return;
   const queue = slotQueues[slot];
-  if (queue.inFlight) {
-    queue.latestBytes = bytes;
-    queue.latestNote = note;
-    return;
-  }
+
+  // Replace any backlog with the latest sequence to stay responsive during drags
+  queue.pendingFrames = [...frames];
+  if (queue.inFlight) return;
 
   queue.inFlight = true;
-  let nextBytes: number[] | null = bytes;
-  let nextNote: string | undefined = note;
-
   try {
-    while (nextBytes) {
-      await writeRawBleBytes(slot, nextBytes, nextNote);
-      nextBytes = queue.latestBytes;
-      nextNote = queue.latestNote;
-      queue.latestBytes = null;
-      queue.latestNote = undefined;
+    while (queue.pendingFrames.length > 0) {
+      const next = queue.pendingFrames.shift();
+      if (!next) break;
+      await writeRawBleBytes(slot, next.bytes, next.note);
+      if (queue.pendingFrames.length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, MULTI_FRAME_PACE_MS));
+      }
     }
   } finally {
     queue.inFlight = false;
@@ -877,6 +951,9 @@ export async function sendBlePower(params: {
 
   await Promise.all(
     params.slots.map(async (slot) => {
+      if (!params.on) {
+        colorModeReady[slot] = false;
+      }
       if (!bleConnections[slot]) {
         pushBleLog({
           target: slot === 'pool' ? 'Piscina (offline)' : 'Cascata (offline)',
@@ -889,7 +966,9 @@ export async function sendBlePower(params: {
         });
         return;
       }
-      await enqueueSerializedWrite(slot, bytes, `${params.protocol} · ${params.on ? 'ON' : 'OFF'}`);
+      await enqueueSerializedFrames(slot, [
+        { bytes, note: `${params.protocol} · ${params.on ? 'ON' : 'OFF'}` },
+      ]);
     }),
   );
 }
@@ -899,6 +978,8 @@ export async function sendBleRgb(params: {
   r: number;
   g: number;
   b: number;
+  brightness?: number;
+  brightnessOnly?: boolean;
   on: boolean;
   sendPowerFirst?: boolean;
   protocol: BleProtocolId;
@@ -914,10 +995,24 @@ export async function sendBleRgb(params: {
     return;
   }
 
-  const rgbBytes = buildBleRgbFrame(params.protocol, params.r, params.g, params.b);
-  const hexFrame = formatHexBytes(rgbBytes);
+  const brightness = params.brightness ?? 100;
+  const nativeBrightnessProtocol =
+    params.protocol === 'dmrrba-5a' || params.protocol === 'hilighting-55';
+  const effectiveRgb = nativeBrightnessProtocol
+    ? { r: clampByte(params.r), g: clampByte(params.g), b: clampByte(params.b) }
+    : scaleRgbByBrightness({ r: params.r, g: params.g, b: params.b }, brightness);
+
+  const rgbBytes = buildBleRgbFrame(
+    params.protocol,
+    effectiveRgb.r,
+    effectiveRgb.g,
+    effectiveRgb.b,
+  );
+  const brightBytes = buildBleBrightnessFrame(params.protocol, brightness);
 
   if (params.mode === 'mock') {
+    const previewBytes = params.brightnessOnly && brightBytes ? brightBytes : rgbBytes;
+    const hexFrame = formatHexBytes(previewBytes);
     params.slots.forEach((slot) => {
       pushBleLog({
         target: slot === 'pool' ? 'mock-piscina' : 'mock-cascata',
@@ -926,7 +1021,7 @@ export async function sendBleRgb(params: {
         latencyMs: 11,
         ok: true,
         transport: 'mock',
-        note: `${params.protocol} · RGB`,
+        note: `${params.protocol} · ${params.brightnessOnly && brightBytes ? `Brilho ${brightness}%` : 'RGB'}`,
       });
     });
     return;
@@ -938,7 +1033,7 @@ export async function sendBleRgb(params: {
         pushBleLog({
           target: slot === 'pool' ? 'Piscina (offline)' : 'Cascata (offline)',
           charShort: '—',
-          hexFrame,
+          hexFrame: formatHexBytes(rgbBytes),
           latencyMs: 0,
           ok: false,
           transport: 'ble',
@@ -947,11 +1042,44 @@ export async function sendBleRgb(params: {
         return;
       }
 
-      if (params.sendPowerFirst) {
-        const powerBytes = buildBlePowerFrame(params.protocol, true);
-        await enqueueSerializedWrite(slot, powerBytes, `${params.protocol} · ON`);
+      const frames: QueuedFrameItem[] = [];
+
+      if (params.sendPowerFirst || !colorModeReady[slot]) {
+        if (params.sendPowerFirst) {
+          frames.push({
+            bytes: buildBlePowerFrame(params.protocol, true),
+            note: `${params.protocol} · ON`,
+          });
+        }
+        const modeFrame = buildBleColorModeFrame(params.protocol);
+        if (modeFrame) {
+          frames.push({
+            bytes: modeFrame,
+            note: `${params.protocol} · Modo RGB`,
+          });
+        }
+        colorModeReady[slot] = true;
       }
-      await enqueueSerializedWrite(slot, rgbBytes, `${params.protocol} · RGB`);
+
+      if (params.brightnessOnly && brightBytes) {
+        frames.push({
+          bytes: brightBytes,
+          note: `${params.protocol} · Brilho ${brightness}%`,
+        });
+      } else {
+        frames.push({
+          bytes: rgbBytes,
+          note: `${params.protocol} · RGB`,
+        });
+        if (params.sendPowerFirst && brightBytes && brightness < 100) {
+          frames.push({
+            bytes: brightBytes,
+            note: `${params.protocol} · Brilho ${brightness}%`,
+          });
+        }
+      }
+
+      await enqueueSerializedFrames(slot, frames);
     }),
   );
 }
@@ -961,6 +1089,8 @@ interface QueuedBleSync {
   r: number;
   g: number;
   b: number;
+  brightness?: number;
+  brightnessOnly?: boolean;
   on: boolean;
   sendPowerFirst?: boolean;
   protocol: BleProtocolId;
@@ -978,7 +1108,7 @@ const throttleSlots = new Map<string, ThrottleSlot>();
 
 function buildSignature(payload: QueuedBleSync): string {
   const slotsKey = [...payload.slots].sort().join(',');
-  return `${payload.mode}|${payload.protocol}|${slotsKey}|${payload.on ? '1' : '0'}|${payload.r},${payload.g},${payload.b}`;
+  return `${payload.mode}|${payload.protocol}|${slotsKey}|${payload.on ? '1' : '0'}|${payload.r},${payload.g},${payload.b}|${payload.brightness ?? 100}|${payload.brightnessOnly ? 'B' : 'C'}`;
 }
 
 export function queueThrottledBleSync(slotKey: string, payload: QueuedBleSync): void {
